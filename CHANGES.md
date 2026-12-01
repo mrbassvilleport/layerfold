@@ -1,7 +1,7 @@
 # What Layerfold changes in EffectCraft
 
-Layerfold is based on [EffectCraft](https://github.com/storytold/effectcraft) 0.25.1, tag `v0.25.1`,
-commit `f5ce0dc56803a47ea9e483f400ab1c24426caa50`. This file lists how it differs. It also serves as
+Layerfold is based on [EffectCraft](https://github.com/storytold/effectcraft) 0.26.0, tag `v0.26.0`,
+commit `c9339144c4ed1c5fc58292273b1c2c81c6116b58`. This file lists how it differs. It also serves as
 the notice of modified files that the Apache-2.0 license asks for. To see every changed line, compare
 this repository with that tag. Most of the changes are in `crates/ui-egui/`, `crates/engine/`,
 `crates/project/` and `editor/`.
@@ -23,6 +23,8 @@ this repository with that tag. Most of the changes are in `crates/ui-egui/`, `cr
   a matte or an expression.
 - Rendering, solo, export (layered frames, Lottie, FCP XML, FCPXML, OTIO) and the `active`, `hasVideo`
   and `audioActive` values in expressions and scripts take groups into account.
+- The camera tools' pivot under the cursor and scene centre, and the check that decides whether a frozen
+  Object Matte is out of date, skip layers in a group with Video off, track matte sources included.
 - Precompose takes layers from one group level only, and the new layer takes their place in the group.
 - Un-precompose puts the unpacked layers in the pre-comp layer's groups. It refuses a locked group, and
   warns before dropping groups inside the nested composition that hide, mute or lock layers.
@@ -70,6 +72,10 @@ this repository with that tag. Most of the changes are in `crates/ui-egui/`, `cr
 - A build setup that doesn't need Visual Studio: a local Rust and LLVM-MinGW in `editor/.tools/`.
 - Fixes for failures specific to this toolchain: posterize rounding in `crates/effects/src/misc.rs`,
   which made CPU and GPU results differ, and path and rounding assumptions in tests.
+- Debug builds and tests link a Common Controls 6 manifest (`editor/scripts/dev-manifest/`), without which
+  they stop at startup on this toolchain. Release builds don't need it.
+- Interface tests share one copy of the system fallback fonts per process instead of copying them for
+  every test window, which ran out of memory in a single test process (`crates/ui-egui/src/theme.rs`).
 - Font fallback for Arabic, Hebrew, Indic, Thai and CJK text no longer lets a loaded third-party font
   replace the system family (`crates/text/src/fonts.rs`).
 - The control channel's connection is no longer inherited by child processes such as the crash

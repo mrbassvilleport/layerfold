@@ -24,7 +24,10 @@ fn deep_nesting_stays_inside_the_name_column() {
         (0..16).map(|i| s.execute("layer.group", json!({"layers": [l], "name": format!("G{i}")})).unwrap()["group"].as_u64().unwrap()).collect();
     s.execute("layer.setSwitch", json!({"layers": [l], "switch": "guide", "value": true})).unwrap();
     s.state.selected_layers = vec![LayerId(l)];
-    let mut h = Harness::builder().with_size(vec2(1100.0, 2000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1100.0, 2000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(4);
     let row = rect(&h, &format!("timeline.layer.{l}.row"));
     let mark = rect(&h, &format!("timeline.layer.{l}.guide"));

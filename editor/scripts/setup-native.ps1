@@ -26,7 +26,8 @@ try {
 Write-Host 'LLVM dlltool is ready for paths containing spaces.'
 
 # Rust's bundled MinGW libraries omit shlwapi, which webbrowser (and therefore eframe)
-# links. Use the official LLVM-MinGW package for this import library and Windows resources.
+# links, and propsys, which winsafe's shell feature links (craft-libs' Windows window code).
+# Use the official LLVM-MinGW package for these import libraries and Windows resources.
 # Keep Rust's linker and CRT: replacing them with LLVM-MinGW's CRT would mix runtimes.
 $manifest = Get-Content -LiteralPath (Join-Path $editorRoot 'native-tools.json') -Raw | ConvertFrom-Json
 if ($manifest.directory -notmatch '^llvm-mingw-[0-9]{8}-msvcrt-x86_64$' -or $manifest.sha256 -notmatch '^[0-9a-f]{64}$') {
@@ -34,9 +35,10 @@ if ($manifest.directory -notmatch '^llvm-mingw-[0-9]{8}-msvcrt-x86_64$' -or $man
 }
 $nativeRoot = Join-Path $toolsDir $manifest.directory
 $readyFile = Join-Path $nativeRoot '.installed-sha256'
-$importLibrary = Join-Path $nativeRoot 'x86_64-w64-mingw32/lib/libshlwapi.a'
+$importNames = @('libshlwapi.a', 'libpropsys.a')
+$importLibraries = @($importNames | ForEach-Object { Join-Path $nativeRoot "x86_64-w64-mingw32/lib/$_" })
 $windres = Join-Path $nativeRoot 'bin/x86_64-w64-mingw32-windres.exe'
-$requiredFiles = @($importLibrary, $windres, (Join-Path $nativeRoot 'bin/llvm-rc.exe'))
+$requiredFiles = @($importLibraries) + @($windres, (Join-Path $nativeRoot 'bin/llvm-rc.exe'))
 $ready = (Test-Path -LiteralPath $readyFile) -and ((Get-Content -LiteralPath $readyFile -Raw).Trim() -eq $manifest.sha256)
 foreach ($required in $requiredFiles) { $ready = $ready -and (Test-Path -LiteralPath $required) }
 if (-not $ready) {
@@ -55,12 +57,24 @@ if (-not $ready) {
 foreach ($required in $requiredFiles) {
     if (-not (Test-Path -LiteralPath $required)) { throw "LLVM-MinGW installation is incomplete: $required" }
 }
-# Add only the missing system import library to the project-local sysroot's existing search
+# Add only the missing system import libraries to the project-local sysroot's existing search
 # path. No global Rust flags, no replacement CRT libraries and no changes to Cargo dependencies.
 $sysrootLib = Join-Path (Split-Path -Parent $llvmBin) 'lib/self-contained'
-Copy-Item -LiteralPath $importLibrary -Destination (Join-Path $sysrootLib 'libshlwapi.a') -Force
+foreach ($importLibrary in $importLibraries) {
+    Copy-Item -LiteralPath $importLibrary -Destination (Join-Path $sysrootLib (Split-Path -Leaf $importLibrary)) -Force
+}
 & $windres --version
 if ($LASTEXITCODE -ne 0) { throw 'The Windows resource compiler could not start.' }
+# The Common Controls 6 manifest that cargo.ps1 links into debug builds (the comment there says why).
+# The sysroot folder is already on the linker's search path, so the flag names no path with spaces.
+$manifestSource = Join-Path $PSScriptRoot 'dev-manifest'
+Push-Location $manifestSource
+try {
+    & $windres -O coff comctl6.rc (Join-Path $sysrootLib 'layerfold-comctl6.o')
+    if ($LASTEXITCODE -ne 0) { throw 'The debug-build manifest could not be compiled.' }
+} finally {
+    Pop-Location
+}
 Set-Content -LiteralPath $readyFile -Value $manifest.sha256 -Encoding Ascii
-Write-Host 'Windows import library and resource compiler are ready.'
+Write-Host 'Windows import libraries and resource compiler are ready.'
 exit 0

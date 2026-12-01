@@ -21,7 +21,10 @@ fn session() -> Session {
 }
 
 fn harness(s: Session) -> Harness<'static, EffectcraftApp> {
-    let mut h = Harness::builder().with_size(egui::vec2(1680.0, 1020.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1680.0, 1020.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     h
 }
@@ -179,7 +182,10 @@ fn a_bogus_timeline_zoom_does_not_hang_the_app() {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "C", "width": 320, "height": 180, "duration": 100})).unwrap();
     s.execute("layer.newText", json!({"text": "Title"})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600., 900.)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600., 900.))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(5);
     for pps in [json!(1e30), json!(0.0), json!(-5.0), json!(1e-300)] {
         send(&mut h, "ui.set", json!({"timeline": {"pps": pps, "start": 1.0}}));

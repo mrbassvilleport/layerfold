@@ -1,0 +1,2 @@
+// Linked into debug builds only by editor/scripts/cargo.ps1 (see the comment there).
+1 24 "comctl6.manifest"

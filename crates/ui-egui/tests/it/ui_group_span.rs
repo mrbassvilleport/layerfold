@@ -17,7 +17,11 @@ fn harness() -> (Harness<'static, EffectcraftApp>, [u64; 4], u64) {
     }
     let g = s.execute("layer.group", json!({"layers":[ids[0],ids[1],ids[2]],"name":"G"})).unwrap()["group"].as_u64().unwrap();
     s.execute("layer.select", json!({"layers":[ids[3]]})).unwrap();
-    let mut h = Harness::builder().with_size(vec2(1900., 1000.)).with_step_dt(1.0 / 60.0).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1900., 1000.))
+        .with_step_dt(1.0 / 60.0)
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     (h, ids, g)
 }

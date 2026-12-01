@@ -9,7 +9,7 @@ if ($cargoArguments.Count -gt 0 -and $cargoArguments[0] -eq '--upstream') {
     $cargoArguments = @($cargoArguments | Select-Object -Skip 1)
 }
 $portableCargo = Join-Path $editorRoot '.tools/cargo/bin/cargo.exe'
-$environmentNames = @('CARGO_HOME', 'RUSTUP_HOME', 'PATH', 'CARGO_TARGET_DIR', 'RUSTUP_TOOLCHAIN', 'CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER', 'WINDRES', 'AR', 'EFFECTCRAFT_REQUIRE_WINRES', 'CARGO_PROFILE_DEV_DEBUG', 'EFFECTCRAFT_SYSTEM_LOCALE', 'CARGO_ENCODED_RUSTFLAGS')
+$environmentNames = @('CARGO_HOME', 'RUSTUP_HOME', 'PATH', 'CARGO_TARGET_DIR', 'RUSTUP_TOOLCHAIN', 'CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER', 'CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS', 'WINDRES', 'AR', 'EFFECTCRAFT_REQUIRE_WINRES', 'CARGO_PROFILE_DEV_DEBUG', 'EFFECTCRAFT_SYSTEM_LOCALE', 'CARGO_ENCODED_RUSTFLAGS')
 $savedEnvironment = @{}
 foreach ($name in $environmentNames) { $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 $cargoResult = 1
@@ -59,8 +59,8 @@ try {
     }
     $nativeManifest = Get-Content -LiteralPath (Join-Path $editorRoot 'native-tools.json') -Raw | ConvertFrom-Json
     $resourceCompiler = Join-Path $editorRoot ".tools/$($nativeManifest.directory)/bin/x86_64-w64-mingw32-windres.exe"
-    $importLibrary = Join-Path (Split-Path -Parent $llvmBin) 'lib/self-contained/libshlwapi.a'
-    if (-not (Test-Path -LiteralPath $resourceCompiler) -or -not (Test-Path -LiteralPath $importLibrary)) {
+    $importLibraries = @('libshlwapi.a', 'libpropsys.a', 'layerfold-comctl6.o' | ForEach-Object { Join-Path (Split-Path -Parent $llvmBin) "lib/self-contained/$_" })
+    if (-not (Test-Path -LiteralPath $resourceCompiler) -or ($importLibraries | Where-Object { -not (Test-Path -LiteralPath $_) })) {
         throw 'Windows build support is missing. Run editor/scripts/setup.ps1.'
     }
     $env:WINDRES = $resourceCompiler
@@ -84,6 +84,12 @@ try {
         $sourceRoot = [IO.Path]::GetFullPath((Split-Path -Parent $editorRoot))
         $cargoHome = [IO.Path]::GetFullPath($env:CARGO_HOME)
         $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$sourceRoot=/src/layerfold$([char]0x1f)--remap-path-prefix=$cargoHome=/cargo"
+    } elseif ($null -eq $savedEnvironment['CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS']) {
+        # windows-gnu has no function sections, so the linker keeps every winsafe function in a kept
+        # object, TaskDialog included, and that import exists only in Common Controls 6. Without a
+        # manifest Windows loads Common Controls 5 and stops every debug program and test at start
+        # (0xC0000139). Release builds use LTO, which drops the unused import, and get no manifest.
+        $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = '-Clink-arg=-l:layerfold-comctl6.o'
     }
     $env:PATH = "$(Split-Path -Parent $portableCargo);${aliasBin};${llvmBin};${nativeTools};$env:PATH"
     & $portableCargo @cargoArguments

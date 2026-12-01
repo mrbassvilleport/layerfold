@@ -393,7 +393,7 @@ pub fn install(ctx: &egui::Context, t: &Tokens, language: &str) {
         stack.push("noto-symbols2".into());
     }
     install_script_fallbacks(&mut fonts, language);
-    ctx.set_fonts(fonts);
+    craft_ui::fonts::load(ctx, fonts);
     apply_visuals(ctx, t);
 }
 
@@ -532,8 +532,7 @@ fn install_script_fallbacks(family_fonts: &mut FontDefinitions, language: &str) 
             let Some(font) = face.font() else { continue };
             seen.push(id);
             // Use the already-read, parsed bytes rather than reading a font file twice.
-            let mut data = FontData::from_owned(font.data().as_bytes().to_vec());
-            data.index = face.info.index;
+            let mut data = FontData::from_blob(shared_face_bytes(id, font.data().as_bytes()), face.info.index);
             let name = if name == "catalog-system" { format!("{name}-{:x}", probe as u32) } else { name.to_string() };
             data.tweak = baseline_tweak(&base_face, &face);
             family_fonts.font_data.insert(name.clone(), Arc::new(data));
@@ -544,6 +543,18 @@ fn install_script_fallbacks(family_fonts: &mut FontDefinitions, language: &str) 
         }
         names
     }
+}
+
+/// One copy per process of a system face's bytes, shared by every context that installs it. The CJK
+/// faces alone are tens of megabytes; copying them for each install (each language change, each
+/// test window) multiplied that, and the UI runtime keeps a test window's context alive to the end of
+/// the test process, so a full `cargo test` of the interface ran out of memory.
+#[cfg(not(target_arch = "wasm32"))]
+fn shared_face_bytes(id: effectcraft_text::fonts::FaceId, bytes: &[u8]) -> Arc<dyn AsRef<[u8]> + Send + Sync> {
+    static SHARED: std::sync::Mutex<std::collections::BTreeMap<effectcraft_text::fonts::FaceId, Arc<dyn AsRef<[u8]> + Send + Sync>>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let mut shared = SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(shared.entry(id).or_insert_with(|| Arc::new(bytes.to_vec())))
 }
 
 /// The faces the interface asks for before it settles on the one a composed frame renders with.
@@ -682,6 +693,7 @@ mod script_font_tests {
     /// interface's fonts installed.
     fn assert_drawn(language: &str, text: &str) {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         super::install(&ctx, &super::Tokens::for_kind(super::ThemeKind::Dark), language);
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
         // No renderer here: drop the frame's texture uploads (egui asserts on unhandled ones in debug).
@@ -767,6 +779,7 @@ mod script_font_tests {
     #[test]
     fn simplified_chinese_interface_draws_simplified_hanzi_after_another_language() {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let tokens = super::Tokens::for_kind(super::ThemeKind::Dark);
         super::install(&ctx, &tokens, "en");
         super::install(&ctx, &tokens, "zh-hans");
@@ -798,6 +811,7 @@ mod script_font_tests {
             return;
         }
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         super::install(&ctx, &super::Tokens::for_kind(super::ThemeKind::Dark), "en");
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
         out.textures_delta.clear();
@@ -839,6 +853,7 @@ mod script_font_tests {
             return;
         }
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         ctx.set_pixels_per_point(2.0);
         super::install(&ctx, &super::Tokens::for_kind(super::ThemeKind::Dark), "ja");
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
@@ -923,6 +938,7 @@ mod tests {
     #[test]
     fn every_family_reaches_the_symbol_fallback() {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         install(&ctx, &Tokens::for_kind(Default::default()), "en");
         ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
         for family in [FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name("medium".into()), FontFamily::Name("semibold".into())] {

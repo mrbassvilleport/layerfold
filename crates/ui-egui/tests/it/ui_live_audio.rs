@@ -43,7 +43,11 @@ fn scene(muted: bool) -> (Harness<'static, EffectcraftApp>, Output, u64, u64, u6
     let factory = output.clone();
     let mut app = EffectcraftApp::new(s);
     app.hooks.audio_device = Some(Box::new(move |_| Some(Box::new(factory.clone()))));
-    let mut h = Harness::builder().with_size(egui::vec2(1600., 900.)).with_step_dt(1.0 / 30.0).build_eframe(|_| app);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600., 900.))
+        .with_step_dt(1.0 / 30.0)
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| app);
     h.run_steps(3);
     // Playback measures time with the app clock, not egui's input time.
     let now = h.state().now();

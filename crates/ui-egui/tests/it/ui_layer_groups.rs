@@ -14,7 +14,11 @@ fn harness() -> (Harness<'static, EffectcraftApp>, Vec<u64>) {
     }
     let ids = s.active_comp().unwrap().layers.iter().map(|l| l.id.0).collect::<Vec<_>>();
     s.execute("layer.select", json!({"layers":[ids[2],ids[1]]})).unwrap();
-    let mut h = Harness::builder().with_size(vec2(1900., 1000.)).with_step_dt(1.0 / 60.0).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1900., 1000.))
+        .with_step_dt(1.0 / 60.0)
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     (h, ids)
 }
@@ -69,7 +73,11 @@ fn shift_range_excludes_children_of_collapsed_folders() {
                 s.execute("edit.deselectAll", json!({})).unwrap();
                 let original = s.project.to_file_json().unwrap();
                 let undo = s.history.undo.len();
-                let mut h = Harness::builder().with_size(vec2(1900., 1000.)).with_step_dt(1.0 / 60.0).build_eframe(|_| EffectcraftApp::new(s));
+                let mut h = Harness::builder()
+                    .with_size(vec2(1900., 1000.))
+                    .with_step_dt(1.0 / 60.0)
+                    .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+                    .build_eframe(|_| EffectcraftApp::new(s));
                 h.run_steps(3);
                 let (anchor, end) = if reverse { (ids[3], ids[0]) } else { (ids[0], ids[3]) };
                 let part = if body { "bar" } else { "row" };

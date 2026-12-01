@@ -167,6 +167,7 @@ use super::commands;
 pub use aep::is_aep_path;
 pub use enabled::always;
 pub(crate) use enabled::{has_comp, has_keys, has_layers, has_project_selection, not_yet, not_yet_run};
+pub use file_more::interpretation_targets;
 #[cfg(test)]
 pub(crate) use group_locks::{ExprComp, ExprLayer, ExprLayerRef, expr_layer_refs};
 pub(crate) use group_locks::{locked_dependant, locked_reader_of_comps};

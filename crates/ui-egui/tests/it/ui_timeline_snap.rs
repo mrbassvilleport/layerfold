@@ -19,7 +19,10 @@ fn harness(pps: f64) -> (Harness<'static, EffectcraftApp>, LayerId, LayerId, u64
     s.execute("layer.select", json!({"layers":[moving.0,other.0]})).unwrap();
     s.execute("time.set", json!({"time":1.5})).unwrap();
     let uid = s.active_comp().unwrap().layer(moving).unwrap().props.prop("transform/opacity").unwrap().uid;
-    let mut h = Harness::builder().with_size(vec2(1900.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1900.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     let ctx = h.ctx.clone();
     effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.reveal.opacity", json!({})).unwrap();

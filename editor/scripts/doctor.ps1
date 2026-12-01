@@ -26,8 +26,10 @@ $nativeRoot = Join-Path $editorRoot ".tools/$($nativeManifest.directory)"
 Report 'Windows resources' (Test-Path -LiteralPath (Join-Path $nativeRoot 'bin/x86_64-w64-mingw32-windres.exe')) $nativeManifest.directory
 $toolchain = Get-Content -LiteralPath (Join-Path $editorRoot 'rust-toolchain.toml') -Raw
 $version = [regex]::Match($toolchain, '(?m)^channel = "([0-9.]+)"')
-$importLibrary = Join-Path $editorRoot ".tools/rustup/toolchains/$($version.Groups[1].Value)-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained/libshlwapi.a"
-Report 'Windows import library' (Test-Path -LiteralPath $importLibrary) 'shlwapi (required by the upstream UI)'
+$sysrootLib = Join-Path $editorRoot ".tools/rustup/toolchains/$($version.Groups[1].Value)-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained"
+Report 'Windows import library' (Test-Path -LiteralPath (Join-Path $sysrootLib 'libshlwapi.a')) 'shlwapi (required by the upstream UI)'
+Report 'Windows import library' (Test-Path -LiteralPath (Join-Path $sysrootLib 'libpropsys.a')) 'propsys (required by winsafe in the upstream UI)'
+Report 'Debug-build manifest' (Test-Path -LiteralPath (Join-Path $sysrootLib 'layerfold-comctl6.o')) 'Common Controls 6 for debug programs and tests'
 & (Join-Path $PSScriptRoot 'cargo.ps1') --version
 Report 'Cargo' ($LASTEXITCODE -eq 0) 'Pinned project toolchain'
 & (Join-Path $PSScriptRoot 'cargo.ps1') metadata --no-deps --format-version 1 --offline | Out-Null

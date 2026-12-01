@@ -22,7 +22,7 @@ fn harness() -> (Harness<'static, EffectcraftApp>, u64, u64) {
     s.execute("layer.timing", json!({"layers": [pre], "in": 3.0, "out": 7.0})).unwrap();
     s.execute("layer.select", json!({"layers": []})).unwrap();
     let app = EffectcraftApp::new(s);
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| app);
+    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
     h.run_steps(4);
     (h, solid, pre)
 }
@@ -239,7 +239,10 @@ fn trim_edges_stick_to_the_source_ends() {
     s.execute("layer.timing", json!({"layers": [pre], "start": 1.0})).unwrap();
     s.execute("layer.timing", json!({"layers": [pre], "in": 2.0, "out": 4.0})).unwrap();
     s.execute("layer.select", json!({"layers": []})).unwrap();
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(4);
     let b = bar(&h, pre);
     let (pps, y) = (b.width() / 2.0, b.center().y);
@@ -330,7 +333,10 @@ fn footage_bars_show_frames_and_can_turn_them_off() {
     };
     let clip = std::sync::Arc::make_mut(&mut s.project).add_item("Clip", Default::default(), None, ItemKind::Footage(footage));
     let layer = s.execute("layer.addItem", json!({"item": clip.0})).unwrap()["layer"].as_u64().unwrap();
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     let id = format!("timeline.layer.{layer}.frames");
     let shown = |h: &Harness<'_, EffectcraftApp>| h.state().auto.find(&id).map(|e| e.label.clone());
     let start = std::time::Instant::now();
@@ -410,7 +416,10 @@ fn purged_caches_decode_the_frames_again() {
     let clip =
         std::sync::Arc::make_mut(&mut s.project).add_item("Clip", Default::default(), None, effectcraft_engine::project::ItemKind::Footage(video("clip.mp4")));
     let layer = s.execute("layer.addItem", json!({"item": clip.0})).unwrap()["layer"].as_u64().unwrap();
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     wait_for_frames(&mut h, layer);
     // Until every tile is in: those still on their way would look like decoding again.
     let mut before = source.tiles();
@@ -442,7 +451,10 @@ fn a_hidden_timeline_stops_decoding_frames() {
     let clip =
         std::sync::Arc::make_mut(&mut s.project).add_item("Clip", Default::default(), None, effectcraft_engine::project::ItemKind::Footage(video("clip.mp4")));
     let layer = s.execute("layer.addItem", json!({"item": clip.0})).unwrap()["layer"].as_u64().unwrap();
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     let start = std::time::Instant::now();
     while source.tiles() == 0 {
         assert!(start.elapsed().as_secs() < 30, "no tile was asked for");
@@ -482,7 +494,10 @@ fn a_panicking_decoder_leaves_the_other_frames() {
     let clip =
         std::sync::Arc::make_mut(&mut s.project).add_item("Clip", Default::default(), None, effectcraft_engine::project::ItemKind::Footage(video("clip.mp4")));
     let layer = s.execute("layer.addItem", json!({"item": clip.0})).unwrap()["layer"].as_u64().unwrap();
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     wait_for_frames(&mut h, layer);
 }
 
@@ -500,7 +515,10 @@ fn a_layers_switch_turns_its_frames_off() {
     let on = s.execute("layer.addItem", json!({"item": b.0})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.setSwitch", json!({"layers": [off], "switch": "frames", "value": false})).unwrap();
     s.execute("layer.select", json!({"layers": []})).unwrap();
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     wait_for_frames(&mut h, on);
     let frames = |h: &Harness<'_, EffectcraftApp>, l: u64| h.state().auto.find(&format!("timeline.layer.{l}.frames")).is_some();
     assert!(!frames(&h, off));
@@ -529,7 +547,10 @@ fn shift_trims_to_the_nearest_target() {
     let layer = s.execute("layer.addItem", json!({"item": clip.0})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.timing", json!({"layers": [layer], "in": 0.0, "out": 2.0})).unwrap();
     s.execute("layer.select", json!({"layers": []})).unwrap();
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(4);
     let b = bar(&h, layer);
     let pps = b.width() / 2.0;
@@ -586,7 +607,10 @@ fn frames_come_from_an_enabled_proxy() {
     let clip = p.add_item("Clip", Default::default(), None, ItemKind::Footage(original));
     p.items.get_mut(&clip).unwrap().proxy = Some(Box::new(Proxy { footage: video("proxy.mp4"), enabled: true }));
     let layer = s.execute("layer.addItem", json!({"item": clip.0})).unwrap()["layer"].as_u64().unwrap();
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     wait_for_frames(&mut h, layer);
     let seen = source.0.lock().unwrap();
     assert!(seen.iter().any(|p| p == "proxy.mp4") && !seen.iter().any(|p| p == "original.mp4"), "{seen:?}");
@@ -605,7 +629,10 @@ fn a_slip_released_offscreen_does_not_stick() {
     let pre = s.execute("layer.addItem", json!({"item": "Inner"})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.timing", json!({"layers": [pre], "in": 3.0, "out": 7.0})).unwrap();
     s.execute("layer.select", json!({"layers": []})).unwrap();
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(4);
     let b = bar(&h, pre);
     let pps = b.width() / 4.0;
@@ -644,7 +671,7 @@ fn trimming_a_layer_shorter_than_a_frame_does_not_crash() {
     s.execute("layer.timing", json!({"layers": [layer], "in": 0.0, "out": 1.0 / 60.0})).unwrap();
     s.execute("comp.settings", json!({"frameRate": 24})).unwrap();
     let app = EffectcraftApp::new(s);
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| app);
+    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
     h.run_steps(4);
     let (_, out, _) = timing(&h, layer);
     assert!(out < 1.0 / 24.0, "the layer stays shorter than a frame: {out}");
@@ -681,7 +708,10 @@ fn a_text_layers_bar_repeats_its_text_along_the_bar() {
     let solid = s.execute("layer.newSolid", json!({"name": "S", "color": "#336699"})).unwrap()["layer"].as_u64().unwrap();
     let text = s.execute("layer.newText", json!({"text": "First line\nsecond"})).unwrap()["layer"].as_u64().unwrap();
     let _device = crate::gpu_test::lock();
-    let mut h = Harness::builder().with_size(vec2(1600., 900.)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600., 900.))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(5);
     let label = |h: &Harness<'_, EffectcraftApp>, id: u64| h.state().auto.find(&format!("timeline.layer.{id}.barText")).map(|e| e.label.clone());
     assert_eq!(label(&h, text).as_deref(), Some("First line second"));
@@ -707,7 +737,10 @@ fn a_bar_without_a_plain_first_text_still_says_something() {
     let driven = s.execute("layer.newText", json!({"text": "Base", "name": "Driven layer"})).unwrap()["layer"].as_u64().unwrap();
     s.execute("prop.setExpression", json!({"layer": driven, "path": "text/sourceText", "expression": "'Driven'"})).unwrap();
     let blank = s.execute("layer.newText", json!({"text": " ", "name": "Blank layer"})).unwrap()["layer"].as_u64().unwrap();
-    let mut h = Harness::builder().with_size(vec2(1600., 900.)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600., 900.))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(5);
     let label = |id: u64| h.state().auto.find(&format!("timeline.layer.{id}.barText")).map(|e| e.label.clone());
     assert_eq!(label(typed).as_deref(), Some("Typed on"));
@@ -730,7 +763,10 @@ fn a_bar_takes_only_text_the_layer_can_show() {
     let comp = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
     comp.layer_mut(LayerId(typed)).unwrap().props.prop_mut("text/sourceText").unwrap().keys[1].muted = true;
     comp.layer_mut(LayerId(plain)).unwrap().props.prop_mut("text/sourceText").unwrap().value = effectcraft_engine::keyframe::Value::Str("Plain".into());
-    let mut h = Harness::builder().with_size(vec2(1600., 900.)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600., 900.))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(5);
     let label = |id: u64| h.state().auto.find(&format!("timeline.layer.{id}.barText")).map(|e| e.label.clone());
     assert_eq!(label(typed).as_deref(), Some("Live"));

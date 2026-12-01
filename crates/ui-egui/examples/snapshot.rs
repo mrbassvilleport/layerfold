@@ -135,7 +135,8 @@ fn main() {
     let (tx, rx) = mpsc::channel::<ControlRequest>();
     let builder = Harness::builder().with_size(egui::vec2(args.size.0, args.size.1)).with_pixels_per_point(args.scale);
     let builder = if args.software { builder.wgpu() } else { builder.wgpu_setup(hardware_setup()) };
-    let mut harness = builder.build_eframe(move |_cc| EffectcraftApp::new(session).with_control(rx));
+    let mut harness =
+        builder.with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(move |_cc| EffectcraftApp::new(session).with_control(rx));
     // A real window has no painted pointer either; the demos draw their own over these images.
     harness.set_render_cursor(false);
     settle(&mut harness, args.settle);
@@ -177,7 +178,7 @@ fn main() {
             continue;
         }
         let (reply_tx, reply_rx) = mpsc::channel();
-        let _ = tx.send(ControlRequest { method: method.clone(), params, reply: reply_tx });
+        let _ = tx.send(ControlRequest { method: method.clone(), params, reply: reply_tx, abandoned: Default::default() });
         // Requests are answered on a later frame (some wait for input to be processed).
         let deadline = Instant::now() + Duration::from_secs(10);
         let reply = loop {

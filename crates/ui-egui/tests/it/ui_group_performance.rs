@@ -31,7 +31,11 @@ fn groups_frame_cost_on_300_layers() {
                     app.ui.timeline.open_groups.insert(l.props.sub("transform").unwrap().uid);
                 }
             }
-            let mut h = Harness::builder().with_size(egui::vec2(1900., 1000.)).with_step_dt(1.0 / 60.0).build_eframe(|_| app);
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(1900., 1000.))
+                .with_step_dt(1.0 / 60.0)
+                .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+                .build_eframe(|_| app);
             h.run_steps(30);
             let mut samples = Vec::new();
             for _ in 0..80 {
