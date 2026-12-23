@@ -120,6 +120,7 @@ const READS: &[(&str, &[&str])] = &[
     ("mediaBrowser.removeFavorite", &["path"]),
     ("face.model.install", &["path"]),
     ("roto.model.install", &["path"]),
+    ("skin.model.install", &["path"]),
     // Looks up what the file at `path` is (writable roots are readable too).
     ("file.checkOutput", &["path"]),
     // Reads the template at `path`; what it writes is in `MIXED_WRITES`.
@@ -869,6 +870,8 @@ mod tests {
             ("mediaBrowser.fileInfo", "path"),
             ("mediaBrowser.list", "path"),
             ("face.model.install", "path"),
+            ("roto.model.install", "path"),
+            ("skin.model.install", "path"),
             ("templates.create", "path"),
         ] {
             for bad in ["t.ectemplate".to_string(), "../elsewhere/t.ectemplate".to_string(), up.clone(), p(&outside, "t.ectemplate")] {

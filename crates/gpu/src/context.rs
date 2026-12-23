@@ -74,6 +74,7 @@ const FAMILIES: &[(&str, &[&str], &[&str])] = &[
     ("fx_time", &[include_str!("shaders/fx_time.wgsl")], crate::fx_time::KERNELS),
     ("fx_pixel2", &[include_str!("shaders/fx_stylize.wgsl"), include_str!("shaders/fx_pixel2.wgsl")], crate::fx_pixel2::KERNELS),
     ("fx_gen2", &[include_str!("shaders/fx_gen2.wgsl")], crate::fx_gen2::KERNELS),
+    ("fx_skin", &[include_str!("shaders/fx_skin.wgsl")], crate::fx_skin::KERNELS),
     ("inpaint", &[include_str!("shaders/inpaint.wgsl")], crate::inpaint::KERNELS),
 ];
 

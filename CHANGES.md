@@ -65,6 +65,103 @@ this repository with that tag. Most of the changes are in `crates/ui-egui/`, `cr
 - A group's Audio switch can be changed during playback, as EffectCraft 0.24 allows for a layer's own
   Audio and Solo switches.
 
+## Effects
+
+- Skin Retouch (`ec.blur.skinretouch`, in Blur & Sharpen) smooths skin and evens its colour with one
+  Strength slider. Hair, beard, brows, eyes, lips and glasses stay as they are. The mask is made on
+  the CPU once per frame and kept, so the slider doesn't repeat that work; the smoothing runs on the GPU
+  (`crates/effects/src/skin_retouch.rs`, `crates/gpu/src/fx_skin.rs`).
+- The effect finds skin with two trained models that the program doesn't ship: MediaPipe Multiclass
+  Selfie Segmentation and the MediaPipe Face Landmarker. Settings ▸ Skin Retouch downloads them when
+  you ask, or installs them from a file. Until both are installed the effect leaves the picture
+  unchanged, and Effect Controls says why. The commands are `skin.models`, `skin.model.download`,
+  `skin.model.install` and `skin.model.remove`.
+- For this, `crates/segment` gained the selfie segmenter (`selfie.rs`), the TFLite operations it needs,
+  and 3D mesh points and detection thresholds for the Face Landmarker.
+- Skin Retouch also removes pimples, with a Blemishes slider. An analysis of the whole clip unwraps
+  the face of its frames onto one surface, finds round red marks there and follows each through every
+  frame, also while the face mesh is lost. Dark marks such as moles are not patched. In a fast head
+  turn the image tracking can fall behind a mark or settle on a clearer one nearby (a scratch on the
+  neck next to a faint spot on the jaw): where the face mesh is steady and shows the mark's skin
+  squarely, it puts the mark back at its own place (`spots/track.rs`).
+- The analysis then checks every followed mark through the clip twice more (`spots/fit.rs`). It
+  finds the mark itself in each frame by its look, so the patch sits on the mark and not on the
+  tracker's guess, and gives the mark one shape for the whole clip. Each mark is healed in every
+  frame that shows it or left alone in all of them, never in some frames only: a patch that shows,
+  flickers, appears or disappears is worse than a mark left as it is. A mark is left alone when it
+  comes close to the face's edge or to hair in several frames, when it moves away from where it was
+  followed (a fast move), or when no mark is found at its place. Edit Spots draws such marks
+  faint and says why when the pointer is over one; switching it off or on is still kept for later
+  analyses. The status line counts the marks healed and those left alone.
+- At render time the patch is filled from the skin around it, keeps the skin's fine grain and
+  continues a line that crosses it, on the CPU and on the GPU (`crates/effects/src/skin_retouch/spots.rs`
+  and `spots/`, `crates/gpu/src/fx_skin.rs`). What is not skin next to the patch stays as it is.
+- The stored analysis changed with this: a project analysed by an earlier version has its analysis
+  made again in the background once it is opened with the models loaded, and its pimples are not
+  healed until then. Marks chosen by hand and switched off are kept.
+- The analysis runs in the background as soon as the effect is applied and the models are loaded,
+  like Warp Stabilizer's, with Analyze and Cancel in Effect Controls. Its result is saved in the
+  project but is no step of the history: Undo takes back what you did, never the analysis. It runs
+  again when the footage, the layer's masks or the effects above change
+  (`crates/engine/src/analysis/skin_spots.rs`). The commands are `skin.analyze`, `skin.cancel`
+  and `skin.status`.
+- Single marks can be chosen by hand. Edit Spots in Effect Controls draws a circle on every mark in
+  the viewer: a click on the skin heals that place, a click on a circle switches the mark off or on at
+  once (nothing is calculated, so it can be compared with and without), and Alt+click on a hand-made
+  circle deletes it. A list in the viewer says what every click does.
+- A place chosen by hand is healed whatever is there: the mark under the pointer, or a small disc of
+  plain skin. The clicked frame is healed right away, and a background job follows the place through
+  the clip (`spots/hand.rs`): by the picture around it from frame to frame, by the face mesh, and by
+  how the mark itself looked where it was clicked. It holds in profile and behind a strand of hair, and
+  fades only in the frames where the place is turned away or covered. The rest of the analysis stays
+  as it is. Analyses stored by an earlier version are made again once.
+- Each added mark is one step of Undo, however quickly the marks are added and whatever else is edited
+  meanwhile; undoing one leaves the earlier ones healed, and a mark brought back by Redo is healed again
+  by itself. The choices are kept when the clip is analysed again. The commands are `skin.spots`,
+  `skin.spot.add`, `skin.spot.set` and `skin.spot.remove` (`spots/choice.rs`,
+  `crates/ui-egui/src/panels/skin_spots_tool.rs`).
+- The face surface layout for that analysis is derived from MediaPipe's canonical face model (see
+  `ATTRIBUTION.md`).
+- Blemishes also runs a soft blemish filter on every frame that has a face, with no analysis needed
+  (`spots/soften.rs`). Each small round dark dip of the skin is lightened and each small round red
+  or yellow bump flattened, by an amount that follows the frame continuously, so a mark the analysis
+  did not list still fades and nothing switches on and off from one frame to the next. A mark counts
+  as small and round when it is shorter than 3.6 % of the face height in every direction, so creases,
+  folds, hair, shadow edges and broad blush stay. A dip as deep as a mole is left whole. The eyes and
+  the nose base are kept out by zones around the face mesh's points (the end of a lid's crease in a
+  blink is a small round dip too), and nostrils by their depth. The Blemishes slider sets its
+  strength; it runs after the patches, on the CPU, and its result is cached per frame, so dragging
+  Strength does not repeat it.
+- Marks can be kept. Alt+click in Edit Spots adds a mark that the retouch leaves alone, the filter
+  included; it is followed through the clip like any mark added by hand (`skin.spot.add` with
+  `keep: true`). An automatic mark switched off is kept the same way: the filter leaves its tracked
+  place alone in every frame. A kept mark has a dashed light-blue circle, and the hover says what a
+  click does.
+- The analysis keeps moles by itself. The filter's own depth rule works frame by frame, so in a
+  blurred frame, or with the head turned away, a mole can fall under it and fade. The analysis
+  measures every dark mark once with that rule on the clip's mean face texture; a deep one is a mole
+  (at most 12, the deepest), followed through the clip and kept by default, so the filter leaves it
+  alone in every frame. The depth was set on two clips, between their dark pimples and their moles;
+  a dark pimple taken for a mole gets a dashed circle like any kept mark. It is checked like the other marks, so one click heals it without a new
+  analysis, and another keeps it again. `skin.spots` says which marks are moles and what happens to
+  each (`mole`, `action`: `heal` or `keep`), and `skin.status` counts the marks kept. Analyses stored
+  by an earlier version are made again.
+- Skin Retouch finds the face mesh more reliably (`FaceLandmarker::find_settled` in
+  `crates/segment/src/mediapipe.rs`; the search of the face tracker and the other face features is
+  unchanged). The face detector's best box is not always the face (a hand or a curl of hair can win),
+  so the mesh model reads up to four of the best boxes and keeps the first unless a later one is
+  clearly surer. A mesh read from a badly turned or badly
+  sized crop can land askew over the face while still passing the presence threshold, so the crop is
+  taken again from the mesh's own points until it settles (up to four times); a mesh that never settles
+  counts as no face. When the whole frame gives no mesh (a small or blurred face, as in a fast move on
+  4K footage), Skin Retouch looks again inside the skin's own square and takes a mesh found there if its
+  face height agrees with the skin's (`crates/effects/src/skin_retouch.rs`), so the eyes, brows and
+  lips keep their protection in that frame.
+- Skin Retouch no longer recolours an eye in frames where glasses or hair over the face make the mesh
+  model unsure (`FaceLandmarker::find_unsure`). A mesh that settles in place but scores too low now
+  still protects the eyes, brows and lips, when its height is near the skin's and the face is turned no more
+  than 30°. Otherwise it only helps to follow marks chosen by hand.
+
 ## Windows
 
 - An MSI installer (`editor/packaging/windows/`, `editor/scripts/package-msi.ps1`) that installs beside
@@ -116,6 +213,8 @@ a script can still write and read files through other commands, even with its pe
 - `editor/` holds our build scripts, installer and demo filming.
 - `docs/images/demo/` holds the animations in the README. `editor/scripts/demo/` films them from
   synthetic clips with the `snapshot` example, which gained step-by-step pointer gestures for this.
+- `docs/skin-retouch.md` explains Skin Retouch. Its pictures in `docs/images/skin-retouch/` show AI-generated
+  people; `editor/scripts/demo/skin.py` makes them.
 
 ## Known limits
 
@@ -125,6 +224,31 @@ a script can still write and read files through other commands, even with its pe
 - All expressions share one JavaScript environment (from `crates/expr`). An expression that deliberately
   redefines a shared function can get around the locked group check. The result is an allowed delete,
   which Undo reverses.
+- Skin Retouch works with one face per frame, the one it is surest of.
+- Skin Retouch looks at every frame on its own: about 0.2 s of CPU work for a new 1080×1920 frame, so
+  frames that aren't cached yet play slowly. A face turned far from the camera can get no face mesh, and
+  then eyes, brows and lips are protected only by the rougher segmentation mask. Checked on two clips.
+- Skin Retouch's pimple removal needs its analysis first, and the analysis reads every frame up to
+  four times: 46 seconds for a five-second 24 fps clip of 1280×704 (15 to 20 seconds for every second
+  of a 60 fps 1080×1920 clip before the check of the marks was added; not measured since). Marks on
+  the neck or on a side of the face seen only briefly are not found. A pimple that comes close to the
+  face's contour or to hair in several frames, or that is lost in a fast move, stays as it is in the
+  whole clip. The distances of that check are in frame pixels and were set on faces 430 to 610 pixels
+  tall (1080×1920 clips); 4K footage was not checked. Nor was the new fill with a blurring effect
+  above Skin Retouch. In a preview at half or quarter resolution a patch is coarser than in the
+  full-size render. Checked on four clips.
+- The soft blemish filter takes about 0.1 s of CPU per frame for a face 860 pixels tall (1280×704) and
+  for a 4K portrait, on 12 threads, and runs on every frame not yet cached. Moles are found only inside
+  the area searched for pimples: a mole near the hair or the face's edge outside it gets no circle, and
+  the filter's own depth rule is all that keeps it, and a light mole there can fade when the head
+  turns (Alt+click keeps it). Checked on two clips.
+- A mark added by hand needs a face mesh on the frame it is clicked on, and the click runs the two
+  networks on that frame, so the window pauses for a moment. Its circle appears once it has been
+  followed. After the project is reopened, the first added mark starts a full analysis. Checked on
+  one clip.
+- An analysis key hashes the footage path as written. A file imported through a command with forward
+  slashes on Windows gets its path rewritten when the project is reopened, and its analyses (Skin
+  Retouch's and Warp Stabilizer's alike) are then made again.
 - Interface translations are incomplete.
 - Building the MSI needs a licence bundle in `editor/output/share-windows/`, which isn't in this
   repository and no script here creates. The program itself builds without it.

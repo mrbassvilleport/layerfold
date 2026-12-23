@@ -234,7 +234,7 @@ fn scopes_analyze(s: &mut Session, p: &Value) -> Result<Value> {
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         query!("jobs.list", "Background Jobs", "{}", jobs_list),
-        cmd!("jobs.cancel", "Cancel Job", [], None, "{job?: render|track|maskTrack|warp|camera|roto|task:<n>|all}", always, jobs_cancel),
+        cmd!("jobs.cancel", "Cancel Job", [], None, "{job?: render|track|maskTrack|warp|skin|camera|roto|task:<n>|all}", always, jobs_cancel),
         query!("jobs.wait", "Wait for Background Jobs", "{}", jobs_wait),
         query!("mediaBrowser.list", "List Folder", "{path?, importableOnly?}", browser_list),
         cmd!("mediaBrowser.go", "Go to Folder", [], None, "{path?: folder | \"..\", importableOnly?}", browser_enabled, browser_go),

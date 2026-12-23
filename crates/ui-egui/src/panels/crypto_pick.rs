@@ -174,7 +174,7 @@ fn ready(app: &EffectcraftApp, ctx: &egui::Context, q: &Value, start: bool) -> R
 
 /// An engine error as the chip and the status line show it: without the command's "invalid
 /// parameters for `…`:" prefix, capitalised.
-fn shown_error(e: &str) -> String {
+pub(crate) fn shown_error(e: &str) -> String {
     let e = e.strip_prefix("invalid parameters for `").and_then(|r| r.split_once("`: ")).map_or(e, |(_, m)| m);
     let mut c = e.chars();
     c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
@@ -286,7 +286,7 @@ fn make_waiting(app: &mut EffectcraftApp, ctx: &egui::Context, st: &mut State) {
 }
 
 /// Middle-button pan and forwarded right-click for the armed eyedropper overlay.
-fn viewer_pan_and_secondary(app: &mut EffectcraftApp, ctx: &egui::Context, resp: &egui::Response) {
+pub(crate) fn viewer_pan_and_secondary(app: &mut EffectcraftApp, ctx: &egui::Context, resp: &egui::Response) {
     // The middle button pans the viewer, as the Hand tool (and as without the eyedropper).
     if resp.dragged_by(egui::PointerButton::Middle) {
         let pid = egui::Id::unique("viewer-fx-pick-pan");

@@ -363,6 +363,7 @@ impl Session {
         self.history.branches = branches;
         self.history.merge_key = None;
         self.sanitize_after_replacement(edited.as_ref());
+        self.settle_skin(Some(&cur));
         self.bump();
         crate::commands::keep_crypto_probe(self, probe, &cur);
         true

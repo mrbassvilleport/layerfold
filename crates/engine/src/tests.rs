@@ -61,6 +61,7 @@ mod set_selected_keys;
 mod settings;
 mod shared_layers;
 mod shortcut_cmds;
+mod skin_spots;
 pub(crate) mod stubs;
 mod styles;
 mod tail;

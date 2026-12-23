@@ -24,6 +24,15 @@ const MIN_SCORE: f32 = 0.5;
 const NMS_IOU: f32 = 0.3;
 /// Crops are this much larger than the face.
 const ROI_SCALE: f32 = 1.5;
+/// Most detections of one crop [`FaceLandmarker::find_settled`] runs the mesh model on, and how
+/// much higher a later one's presence score must be to win over an earlier one (two faces in the
+/// frame both score near 1: the detector's order decides between them, the same in every frame).
+const FIND_TRIES: usize = 4;
+const CLEARLY_BETTER: f32 = 0.1;
+/// Most times a found mesh's crop is taken again from its own points, and how close two crops in
+/// a row are for the mesh to have settled (centre shift and size change over the size, radians).
+const REFINES: usize = 4;
+const SETTLED: (f32, f32, f32) = (0.06, 0.10, 0.10);
 /// Mesh points whose direction levels the crop: the outer eye corners.
 const EYE_LINE: [usize; 2] = [33, 263];
 
@@ -70,11 +79,48 @@ pub struct Detection {
     pub score: f32,
 }
 
+/// The confidences below which a face counts as absent, as MediaPipe's Face Landmarker options
+/// name them (all 0.5 by default, MediaPipe's defaults). Lower values keep the mesh through
+/// harder poses (three-quarter turns) at the cost of more false faces.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Thresholds {
+    /// A detector box (`min_face_detection_confidence`).
+    pub detection: f32,
+    /// The mesh's presence score when a face is found (`min_face_presence_confidence`).
+    pub presence: f32,
+    /// The mesh's presence score when a face is followed from the previous frame
+    /// (`min_tracking_confidence`); below it the face is looked for again.
+    pub tracking: f32,
+}
+
+impl Default for Thresholds {
+    fn default() -> Thresholds {
+        Thresholds { detection: MIN_SCORE, presence: MIN_SCORE, tracking: MIN_SCORE }
+    }
+}
+
+/// A face mesh with depth: 478 points `[x, y, z]` in frame pixels and the presence score (0–1).
+/// `z` follows MediaPipe's convention: the same scale as `x`, relative to the head's centre,
+/// smaller nearer the camera.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Mesh {
+    pub points: Vec<[f32; 3]>,
+    pub score: f32,
+}
+
+impl Mesh {
+    /// Without depth.
+    pub fn face(&self) -> Face {
+        Face { points: self.points.iter().map(|p| [p[0], p[1]]).collect(), score: self.score }
+    }
+}
+
 pub struct FaceLandmarker {
     detector: Model,
     mesh: Model,
     /// Anchor centres (normalised).
     anchors: Vec<[f32; 2]>,
+    thresholds: Thresholds,
 }
 
 /// SSD anchor centres: per stride group, `fm×fm` cells with two anchors per layer each.
@@ -143,6 +189,23 @@ fn roi_of(bbox: [f32; 4], from: [f32; 2], to: [f32; 2]) -> Roi {
     }
 }
 
+/// Whether two crops frame the same face: centres within [`SETTLED`]`.0` of the size, sizes within
+/// `.1` of each other, turned within `.2` radians.
+fn same_crop(a: &Roi, b: &Roi) -> bool {
+    let size = a.size.max(b.size);
+    let turn = (a.angle - b.angle).sin().atan2((a.angle - b.angle).cos()).abs();
+    size > 0.0
+        && (a.center[0] - b.center[0]).hypot(a.center[1] - b.center[1]) <= SETTLED.0 * size
+        && (a.size - b.size).abs() <= SETTLED.1 * size
+        && turn <= SETTLED.2
+}
+
+/// Whether a detection's centre is inside `region` (`x0, y0, x1, y1`).
+fn in_region(d: &Detection, region: [f32; 4]) -> bool {
+    let c = [(d.bbox[0] + d.bbox[2]) / 2.0, (d.bbox[1] + d.bbox[3]) / 2.0];
+    c[0] >= region[0] && c[0] <= region[2] && c[1] >= region[1] && c[1] <= region[3]
+}
+
 fn bounds(points: &[[f32; 2]]) -> [f32; 4] {
     points
         .iter()
@@ -161,7 +224,16 @@ impl FaceLandmarker {
         if mesh.input_shape(0) != Some(&[1, MESH_SIZE, MESH_SIZE, 3]) || mesh.output(0).map(|o| o.0.iter().product::<usize>()) != Some(MESH_POINTS * 3) {
             return Err("unexpected face mesh".into());
         }
-        Ok(FaceLandmarker { detector, mesh, anchors })
+        Ok(FaceLandmarker { detector, mesh, anchors, thresholds: Thresholds::default() })
+    }
+
+    /// The same model with other confidence thresholds.
+    pub fn with_thresholds(self, thresholds: Thresholds) -> FaceLandmarker {
+        FaceLandmarker { thresholds, ..self }
+    }
+
+    pub fn thresholds(&self) -> Thresholds {
+        self.thresholds
     }
 
     /// Faces in the square `roi` of a frame (frame pixels), best first.
@@ -174,7 +246,7 @@ impl FaceLandmarker {
         for (i, a) in self.anchors.iter().enumerate() {
             let (Some(r), Some(&c)) = (reg.get(i * 16..i * 16 + 16), cls.get(i)) else { break };
             let score = sigmoid(c.clamp(-100.0, 100.0));
-            if score < MIN_SCORE {
+            if score < self.thresholds.detection {
                 continue;
             }
             let (cx, cy, bw, bh) = (r[0] / s + a[0], r[1] / s + a[1], r[2] / s, r[3] / s);
@@ -192,12 +264,7 @@ impl FaceLandmarker {
 
     /// The face mesh in `roi`: 478 points (frame pixels) and the presence score.
     pub fn mesh(&self, rgb: &[[f32; 3]], w: usize, h: usize, roi: &Roi) -> Result<Face> {
-        let x = crop(rgb, w, h, roi, MESH_SIZE, [0.0, 1.0], Border::Replicate);
-        let out = self.mesh.run(&[&x])?;
-        let (Some(pts), Some(flag)) = (out.first(), out.get(1).and_then(|f| f.first())) else { return Err("face mesh: missing outputs".into()) };
-        let s = MESH_SIZE as f32;
-        let points = pts.as_chunks::<3>().0.iter().take(MESH_POINTS).map(|p| roi.to_frame(p[0] / s, p[1] / s)).collect();
-        Ok(Face { points, score: sigmoid(*flag) })
+        Ok(self.mesh_3d(rgb, w, h, roi)?.face())
     }
 
     /// The crop that frames a face found earlier.
@@ -207,14 +274,39 @@ impl FaceLandmarker {
     }
 
     /// The mesh from `roi`, refined once from its own points (a detector box is coarse).
-    fn mesh_refined(&self, rgb: &[[f32; 3]], w: usize, h: usize, roi: &Roi) -> Result<Option<Face>> {
-        let first = self.mesh(rgb, w, h, roi)?;
-        if first.score < MIN_SCORE {
+    fn mesh_refined(&self, rgb: &[[f32; 3]], w: usize, h: usize, roi: &Roi) -> Result<Option<Mesh>> {
+        let first = self.mesh_3d(rgb, w, h, roi)?;
+        if first.score < self.thresholds.presence {
             return Ok(None);
         }
-        let Some(r) = Self::roi_of_face(&first) else { return Ok(None) };
-        let refined = self.mesh(rgb, w, h, &r)?;
-        Ok(Some(if refined.score >= MIN_SCORE { refined } else { first }))
+        let Some(r) = Self::roi_of_face(&first.face()) else { return Ok(None) };
+        let refined = self.mesh_3d(rgb, w, h, &r)?;
+        Ok(Some(if refined.score >= self.thresholds.presence { refined } else { first }))
+    }
+
+    /// The mesh from `roi` once it frames itself, or none; every reading scores at least `presence`.
+    fn mesh_settled(&self, rgb: &[[f32; 3]], w: usize, h: usize, roi: &Roi, presence: f32) -> Result<Option<Mesh>> {
+        let first = self.mesh_3d(rgb, w, h, roi)?;
+        if first.score < presence {
+            return Ok(None);
+        }
+        let Some(mut r) = Self::roi_of_face(&first.face()) else { return Ok(None) };
+        // A mesh of a face frames itself: the crop its own points give yields the same mesh again.
+        // One read from a badly turned or badly sized crop does not (it lands askew over the face,
+        // still above the presence threshold), so the crop is followed until it settles; one that
+        // never does is no face.
+        for _ in 0..REFINES {
+            let refined = self.mesh_3d(rgb, w, h, &r)?;
+            if refined.score < presence {
+                return Ok(None);
+            }
+            let Some(next) = Self::roi_of_face(&refined.face()) else { return Ok(None) };
+            if same_crop(&r, &next) {
+                return Ok(Some(refined));
+            }
+            r = next;
+        }
+        Ok(None)
     }
 }
 
@@ -228,15 +320,48 @@ impl FaceModel for FaceLandmarker {
     }
 
     fn find(&self, rgb: &[[f32; 3]], w: usize, h: usize, region: [f32; 4]) -> Result<Option<Face>> {
-        let inside = |d: &Detection| {
-            let c = [(d.bbox[0] + d.bbox[2]) / 2.0, (d.bbox[1] + d.bbox[3]) / 2.0];
-            c[0] >= region[0] && c[0] <= region[2] && c[1] >= region[1] && c[1] <= region[3]
-        };
-        // Around the region first (a face filling the mask), then the whole frame (a small face).
+        Ok(self.find_3d(rgb, w, h, region)?.map(|m| m.face()))
+    }
+
+    fn follow(&self, rgb: &[[f32; 3]], w: usize, h: usize, prev: &Face) -> Result<Option<Face>> {
+        Ok(self.follow_face(rgb, w, h, prev)?.map(|m| m.face()))
+    }
+}
+
+/// The same with depth (Skin Retouch measures the face height in 3D).
+impl FaceLandmarker {
+    /// The face mesh in `roi` with depth: the model's depth is in crop pixels, so it scales with
+    /// the crop like `x` (MediaPipe's projection of `z` by the crop's width).
+    pub fn mesh_3d(&self, rgb: &[[f32; 3]], w: usize, h: usize, roi: &Roi) -> Result<Mesh> {
+        let x = crop(rgb, w, h, roi, MESH_SIZE, [0.0, 1.0], Border::Replicate);
+        let out = self.mesh.run(&[&x])?;
+        let (Some(pts), Some(flag)) = (out.first(), out.get(1).and_then(|f| f.first())) else { return Err("face mesh: missing outputs".into()) };
+        let s = MESH_SIZE as f32;
+        let points = pts
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .take(MESH_POINTS)
+            .map(|p| {
+                let [x, y] = roi.to_frame(p[0] / s, p[1] / s);
+                [x, y, p[2] / s * roi.size]
+            })
+            .collect();
+        Ok(Mesh { points, score: sigmoid(*flag) })
+    }
+
+    /// The crops a search for a face in `region` looks at: around the region (a face filling
+    /// the mask), then the whole frame (a small face).
+    fn search_rois(w: usize, h: usize, region: [f32; 4]) -> [Roi; 2] {
         let side = (region[2] - region[0]).max(region[3] - region[1]);
         let around = Roi { center: [(region[0] + region[2]) / 2.0, (region[1] + region[3]) / 2.0], size: side * ROI_SCALE, angle: 0.0 };
-        let whole = Roi { center: [w as f32 / 2.0, h as f32 / 2.0], size: w.max(h) as f32, angle: 0.0 };
-        for roi in [around, whole] {
+        [around, Roi { center: [w as f32 / 2.0, h as f32 / 2.0], size: w.max(h) as f32, angle: 0.0 }]
+    }
+
+    /// [`FaceModel::find`] with depth.
+    pub fn find_3d(&self, rgb: &[[f32; 3]], w: usize, h: usize, region: [f32; 4]) -> Result<Option<Mesh>> {
+        let inside = |d: &Detection| in_region(d, region);
+        for roi in Self::search_rois(w, h, region) {
             if !roi.size.is_finite() || roi.size <= 4.0 {
                 continue;
             }
@@ -247,16 +372,66 @@ impl FaceModel for FaceLandmarker {
         Ok(None)
     }
 
-    fn follow(&self, rgb: &[[f32; 3]], w: usize, h: usize, prev: &Face) -> Result<Option<Face>> {
+    /// A stricter [`find_3d`](Self::find_3d) for a caller that changes pixels by the mesh (Skin
+    /// Retouch): a wrong mesh there is worse than none. The detector's best box is not always the
+    /// face (a hand, a curl of hair), so the mesh model's presence score decides between the few
+    /// best ([`FIND_TRIES`]), and a mesh counts only once it frames itself. `whole`: also look at
+    /// the whole frame when the crop around `region` shows no face. Costs up to
+    /// [`FIND_TRIES`] × (1 + [`REFINES`]) mesh runs a crop where the detector sees things that are
+    /// no faces; a plain face takes two or three.
+    pub fn find_settled(&self, rgb: &[[f32; 3]], w: usize, h: usize, region: [f32; 4], whole: bool) -> Result<Option<Mesh>> {
+        let inside = |d: &Detection| in_region(d, region);
+        for roi in Self::search_rois(w, h, region).into_iter().take(if whole { 2 } else { 1 }) {
+            if !roi.size.is_finite() || roi.size <= 4.0 {
+                continue;
+            }
+            let mut best: Option<Mesh> = None;
+            for d in self.detect(rgb, w, h, &roi)?.into_iter().filter(inside).take(FIND_TRIES) {
+                if let Some(m) = self.mesh_settled(rgb, w, h, &roi_of(d.bbox, d.keypoints[0], d.keypoints[1]), self.thresholds.presence)?
+                    && best.as_ref().is_none_or(|b| m.score > b.score + CLEARLY_BETTER)
+                {
+                    best = Some(m);
+                }
+            }
+            if best.is_some() {
+                return Ok(best);
+            }
+        }
+        Ok(None)
+    }
+
+    /// A guess for when [`find_settled`](Self::find_settled) finds nothing: the detector's best box
+    /// around `region` whose mesh frames itself, whatever its presence score. Glasses with hair over
+    /// the face bring that score to zero while the features are still in place. Not to be taken for a
+    /// face: a hand or a curl of hair can settle too.
+    pub fn find_unsure(&self, rgb: &[[f32; 3]], w: usize, h: usize, region: [f32; 4]) -> Result<Option<Mesh>> {
+        let [around, _] = Self::search_rois(w, h, region);
+        if !around.size.is_finite() || around.size <= 4.0 {
+            return Ok(None);
+        }
+        for d in self.detect(rgb, w, h, &around)?.into_iter().filter(|d| in_region(d, region)).take(FIND_TRIES) {
+            if let Some(m) = self.mesh_settled(rgb, w, h, &roi_of(d.bbox, d.keypoints[0], d.keypoints[1]), 0.0)? {
+                return Ok(Some(m));
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`FaceModel::follow`] with depth (`prev`'s depth is not used).
+    pub fn follow_3d(&self, rgb: &[[f32; 3]], w: usize, h: usize, prev: &Mesh) -> Result<Option<Mesh>> {
+        self.follow_face(rgb, w, h, &prev.face())
+    }
+
+    fn follow_face(&self, rgb: &[[f32; 3]], w: usize, h: usize, prev: &Face) -> Result<Option<Mesh>> {
         let Some(roi) = Self::roi_of_face(prev) else { return Ok(None) };
-        let face = self.mesh(rgb, w, h, &roi)?;
-        if face.score >= MIN_SCORE {
+        let face = self.mesh_3d(rgb, w, h, &roi)?;
+        if face.score >= self.thresholds.tracking {
             return Ok(Some(face));
         }
         // Lost by the mesh (a fast move): look for it again near where it was.
         let b = bounds(&prev.points);
         let (gw, gh) = ((b[2] - b[0]) * 0.5, (b[3] - b[1]) * 0.5);
-        self.find(rgb, w, h, [b[0] - gw, b[1] - gh, b[2] + gw, b[3] + gh])
+        self.find_3d(rgb, w, h, [b[0] - gw, b[1] - gh, b[2] + gw, b[3] + gh])
     }
 }
 

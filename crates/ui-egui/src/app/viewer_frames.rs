@@ -130,7 +130,7 @@ impl EffectcraftApp {
             comp: comp.0,
             frame: 0,
             scale: (scale * 1000.0).round() as u32,
-            view: self.view_hash(comp),
+            view: self.view_hash(comp) ^ self.skin_model_stamp(),
             opts: frames::opts_hash(&self.frame_opts(comp, scale)) ^ self.roto_model_stamp() ^ self.lut_stamp() ^ self.purge_stamp(),
         }
     }
@@ -143,6 +143,15 @@ impl EffectcraftApp {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         id.hash(&mut h);
         h.finish() | 1
+    }
+
+    /// Changes when Skin Retouch gets or loses its models, in a project that uses it (0 otherwise):
+    /// a frame it passed through while they were missing or loading is not the retouched frame, so
+    /// the two must not share a cache entry. Part of the view, not of the options, because the
+    /// disk cache's frame keys include the view: frames there outlive the session (the value is
+    /// the same in every run, as in the layer cache's keys).
+    fn skin_model_stamp(&self) -> u64 {
+        if self.session.uses_skin_retouch() { effectcraft_engine::effects::skin_retouch::frames_key() } else { 0 }
     }
 
     /// Changes when a LUT file in use changed on disk (#3493): the frame on screen and the ones
@@ -303,6 +312,48 @@ mod tests {
         // (what the app's watcher does every two seconds)
         effectcraft_engine::lut_reload::check();
         settle(&mut harness, 255);
+    }
+
+    /// Skin Retouch passes its input through until its models are installed: in a project that
+    /// uses it the frames' view (part of the disk cache's frame keys, which outlive the session)
+    /// changes with the models; other projects keep their keys.
+    #[test]
+    fn skin_retouch_frames_are_keyed_by_its_models() {
+        use effectcraft_engine::effects::skin_retouch::{self, segment};
+        struct Skin;
+        impl segment::selfie::SkinModel for Skin {
+            fn info(&self) -> &'static segment::ModelInfo {
+                &segment::SELFIE_MULTICLASS
+            }
+            fn classes(&self, _: &[[f32; 3]], _: usize, _: usize, _: [usize; 4]) -> segment::Result<segment::selfie::SkinClasses> {
+                Err("not used".into())
+            }
+        }
+        /// Empties the process-wide slot when the test ends, failed or not.
+        struct Slot;
+        impl Drop for Slot {
+            fn drop(&mut self) {
+                skin_retouch::set_models(None, None);
+            }
+        }
+        let _slot = Slot;
+        let mut session = effectcraft_engine::Session::default();
+        session.execute("comp.new", serde_json::json!({"width": 64, "height": 36, "duration": 2})).unwrap();
+        session.execute("layer.newSolid", serde_json::json!({"color": "#c09080"})).unwrap();
+        let mut app = crate::EffectcraftApp::new(session);
+        let cid = app.session.active_comp_id().unwrap();
+        let view = |app: &crate::EffectcraftApp| app.frame_series(cid, 1.0).view;
+        skin_retouch::set_models(None, None);
+        let plain = view(&app);
+        skin_retouch::set_models(None, Some(std::sync::Arc::new(Skin)));
+        assert_eq!(view(&app), plain, "a project without Skin Retouch keeps its keys");
+        app.session.execute("effect.apply", serde_json::json!({"layer": 1, "effect": skin_retouch::ID})).unwrap();
+        let loaded = view(&app);
+        skin_retouch::set_models(None, None);
+        let missing = view(&app);
+        assert_ne!(loaded, missing, "the pass-through and the retouched frames must not share a key");
+        skin_retouch::set_models(None, Some(std::sync::Arc::new(Skin)));
+        assert_eq!(view(&app), loaded, "the same models give the same key");
     }
 
     /// #3539: a still re-saved at the same size and reloaded as changed on disk keeps the project

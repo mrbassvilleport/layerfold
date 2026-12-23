@@ -785,7 +785,8 @@ fn obj_repeated_material_libraries_and_textures_load_once() {
 
 #[test]
 fn gltf_textures_naming_one_image_share_it() {
-    let doc = String::from_utf8(fixture("quad.gltf")).unwrap();
+    // Git may check the fixture out with CRLF line ends.
+    let doc = String::from_utf8(fixture("quad.gltf")).unwrap().replace("\r\n", "\n");
     // Three textures of one image: the fixture's sampler, the same sampler again, no sampler.
     let doc = doc.replace(
         "\"textures\": [\n  {\n   \"source\": 0,\n   \"sampler\": 0\n  }\n ]",

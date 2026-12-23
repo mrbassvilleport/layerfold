@@ -40,6 +40,7 @@ pub use analysis::camera_track;
 pub use analysis::mask_track;
 pub use analysis::models;
 pub use analysis::roto;
+pub use analysis::skin_spots;
 pub use analysis::tracking;
 pub use analysis::warp;
 pub use background::jobs;
@@ -158,6 +159,8 @@ pub struct Session {
     pub camera_pending: Vec<(ItemId, LayerId, Uid)>,
     /// The running (or finished, not yet polled) Roto Brush propagation / Freeze.
     pub roto_job: Option<roto::RotoJob>,
+    /// Skin Retouch's clip analysis: the running job and the instances waiting for one.
+    pub skin: skin_spots::SkinAnalysis,
     /// Trained models for Roto Brush and face tracking (Settings ▸ Roto Brush / Face Tracking).
     pub models: models::Models,
     /// Where installed models live (hosts set it; else `models` next to the settings).
@@ -373,6 +376,7 @@ impl Default for Session {
             camera_job: None,
             camera_pending: vec![],
             roto_job: None,
+            skin: Default::default(),
             models: Default::default(),
             models_dir: None,
             roto_pending: vec![],

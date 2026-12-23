@@ -206,6 +206,8 @@ fn popup_eyedropper(app: &mut EffectcraftApp, ui: &mut egui::Ui, painter: &egui:
 /// - while a crosshair pick is armed, its handle previews the cursor position without editing
 ///   the property; the next click sets the point in layer space, and Esc cancels;
 /// - an eyedropper pick samples the frame's colour on click;
+/// - Skin Retouch's Edit Spots mode draws its spots and adds, switches or removes them on click
+///   ([`crate::panels::skin_spots_tool`]);
 /// - otherwise, the point parameters of the selected effects are drawn as draggable ⊕ controls.
 ///
 /// `l2c` is the viewer's layer→comp matrix (it knows the 3D view).
@@ -224,7 +226,19 @@ pub fn viewer_hook(
     // The armed Cryptomatte eyedropper, or the Selection tool while the effect is selected (#2839).
     let crypto = app.ui.fx_pick.clone().filter(|p| p.kind == crate::panels::crypto_pick::KIND).map(|p| (p, false));
     let crypto = crypto.or_else(|| crate::panels::crypto_pick::implicit_pick(app, &ctx).map(|p| (p, true)));
-    let point_preview = if let Some((pick, implicit)) = crypto {
+    // Skin Retouch's Edit Spots mode: its circles and clicks.
+    let skin = app.ui.fx_pick.clone().filter(|p| p.kind == crate::panels::skin_spots_tool::KIND);
+    let point_preview = if let Some(pick) = skin {
+        match ectx.comp.layer(effectcraft_engine::project::LayerId(pick.layer)) {
+            Some(l) => {
+                let m = crate::panels::viewer::from_effect_space(ectx, l, l2c(ectx, l));
+                crate::panels::skin_spots_tool::viewer_hook(app, ui, painter, map, ectx, l, &m, &pick);
+            }
+            // Another composition shown: the mode ends, as an armed eyedropper's does (its hint too).
+            None => crate::panels::skin_spots_tool::end(app),
+        }
+        None
+    } else if let Some((pick, implicit)) = crypto {
         match ectx.comp.layer(effectcraft_engine::project::LayerId(pick.layer)) {
             Some(l) => crate::panels::crypto_pick::viewer_hook(
                 app,

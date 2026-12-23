@@ -522,6 +522,7 @@ fn folder_lock_blocks_analyses_mattes_inserts_and_deletes() {
     s.execute("track.new", json!({"kind": "transform"})).unwrap();
     s.execute("effect.apply", json!({"effect": "Warp Stabilizer"})).unwrap();
     s.execute("effect.apply", json!({"effect": "Roto Brush & Refine Edge"})).unwrap();
+    s.execute("effect.apply", json!({"effect": crate::effects::skin_retouch::ID})).unwrap();
     s.execute("layer.addMask", json!({"layer": clip.0})).unwrap();
     s.execute("layer.setParent", json!({"layers": [text.0], "parent": outside.0})).unwrap();
     // A Type-tool layer left empty, still being edited when its folder is locked.
@@ -534,6 +535,10 @@ fn folder_lock_blocks_analyses_mattes_inserts_and_deletes() {
     for (command, params) in [
         ("track.analyze", json!({"layer": clip.0, "wait": true})),
         ("warp.analyze", json!({"layer": clip.0, "wait": true})),
+        ("skin.analyze", json!({"layer": clip.0, "wait": true})),
+        ("skin.spot.add", json!({"layer": clip.0, "u": 500, "v": 400})),
+        ("skin.spot.set", json!({"layer": clip.0, "index": 0, "enabled": false})),
+        ("skin.spot.remove", json!({"layer": clip.0, "index": 0})),
         ("track.mask", json!({"layer": clip.0, "wait": true})),
         ("roto.propagate", json!({"layer": clip.0, "wait": true})),
         ("roto.freeze", json!({"layer": clip.0, "wait": true})),

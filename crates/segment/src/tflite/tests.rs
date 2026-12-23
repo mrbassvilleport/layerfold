@@ -361,6 +361,323 @@ fn shared_weights_count_once_per_use() {
     refused(&m, "weights are too large");
 }
 
+fn i32s(xs: &[i32]) -> Vec<u8> {
+    xs.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn close(got: &[f32], want: &[f32]) {
+    assert_eq!(got.len(), want.len(), "{got:?} vs {want:?}");
+    assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5), "{got:?} vs {want:?}");
+}
+
+#[test]
+fn broadcast_rules() {
+    let b = Broadcast::new(&[2, 1], &[1, 3], &[2, 3]).unwrap();
+    assert_eq!((b.a.clone(), b.b.clone()), (vec![1, 0], vec![0, 1]));
+    // A bias of the last dimension only.
+    let b = Broadcast::new(&[1, 2, 3], &[3], &[1, 2, 3]).unwrap();
+    assert_eq!(b.b, vec![0, 0, 1]);
+    assert!(Broadcast::new(&[2], &[3], &[3]).is_none());
+    assert!(Broadcast::new(&[2, 1], &[1, 3], &[2, 4]).is_none());
+    assert!(Broadcast::new(&[3], &[3], &[2, 3]).is_none(), "the output may not be larger than both operands");
+    assert!(Broadcast::new(&[1; 7], &[1], &[1; 7]).is_none());
+}
+
+#[test]
+fn broadcasting_add_and_mul() {
+    // (x + [1, 2, 3]) · [[1], [-1]] with a fused RELU on the product.
+    let m = model(
+        vec![f32s(&[1.0, 2.0, 3.0]), f32s(&[1.0, -1.0])],
+        vec![
+            (vec![1, 2, 3], FLOAT32, None),
+            (vec![3], FLOAT32, Some(0)),
+            (vec![1, 2, 3], FLOAT32, None),
+            (vec![1, 2, 1], FLOAT32, Some(1)),
+            (vec![1, 2, 3], FLOAT32, None),
+        ],
+        vec![(op::ADD, vec![0, 1], vec![2], vec![]), (op::MUL, vec![2, 3], vec![4], vec![(0, V::Byte(1))])],
+        vec![0],
+        vec![4],
+    );
+    let m = Model::read(&m).unwrap();
+    let y = m.run(&[&[0.0, 1.0, 2.0, -5.0, -9.0, -3.0]]).unwrap();
+    close(&y[0], &[1.0, 3.0, 5.0, 4.0, 7.0, 0.0]);
+    // Same shapes take the plain element-wise path.
+    let same = model(
+        vec![],
+        vec![(vec![2, 2], FLOAT32, None), (vec![2, 2], FLOAT32, None), (vec![2, 2], FLOAT32, None)],
+        vec![(op::MUL, vec![0, 1], vec![2], vec![])],
+        vec![0, 1],
+        vec![2],
+    );
+    let y = Model::read(&same).unwrap().run(&[&[1.0, 2.0, 3.0, 4.0], &[2.0, 2.0, -1.0, 0.5]]).unwrap();
+    close(&y[0], &[2.0, 4.0, -3.0, 2.0]);
+    // Operands that do not broadcast, or broadcast to another shape than the declared one.
+    for (a, b, out) in [(vec![1, 4], vec![3], vec![1, 4]), (vec![2, 2], vec![4], vec![2, 2]), (vec![1, 3], vec![3], vec![4, 3])] {
+        let bad = model(
+            vec![],
+            vec![(a, FLOAT32, None), (b, FLOAT32, None), (out, FLOAT32, None)],
+            vec![(op::ADD, vec![0, 1], vec![2], vec![])],
+            vec![0, 1],
+            vec![2],
+        );
+        refused(&bad, "do not broadcast");
+    }
+}
+
+#[test]
+fn transpose_sum_and_softmax() {
+    // [1, 2, 3] → transpose (0, 2, 1) → [1, 3, 2] → sum over axis 2 (kept) → [1, 3, 1].
+    let m = model(
+        vec![i32s(&[0, 2, 1]), i32s(&[-1])],
+        vec![
+            (vec![1, 2, 3], FLOAT32, None),
+            (vec![3], INT32, Some(0)),
+            (vec![1, 3, 2], FLOAT32, None),
+            (vec![1], INT32, Some(1)),
+            (vec![1, 3, 1], FLOAT32, None),
+            (vec![1, 3, 2], FLOAT32, None),
+        ],
+        vec![
+            (op::TRANSPOSE, vec![0, 1], vec![2], vec![]),
+            (op::SUM, vec![2, 3], vec![4], vec![(0, V::Byte(1))]),
+            (op::SOFTMAX, vec![2], vec![5], vec![(0, V::Int(2.0f32.to_bits() as i32))]),
+        ],
+        vec![0],
+        vec![2, 4, 5],
+    );
+    let m = Model::read(&m).unwrap();
+    let y = m.run(&[&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]]).unwrap();
+    close(&y[0], &[1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+    close(&y[1], &[5.0, 7.0, 9.0]);
+    // Softmax of (1, 4) times beta 2: e⁰ / (e⁰ + e⁶) first.
+    let lo = 1.0 / (1.0 + 6.0f32.exp());
+    close(&y[2], &[lo, 1.0 - lo, lo, 1.0 - lo, lo, 1.0 - lo]);
+    // Summing every axis without keeping them: one value.
+    let all = model(
+        vec![i32s(&[0, 1])],
+        vec![(vec![2, 3], FLOAT32, None), (vec![2], INT32, Some(0)), (vec![], FLOAT32, None)],
+        vec![(op::SUM, vec![0, 1], vec![2], vec![])],
+        vec![0],
+        vec![2],
+    );
+    close(&Model::read(&all).unwrap().run(&[&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]]).unwrap()[0], &[21.0]);
+}
+
+#[test]
+fn bad_permutations_axes_and_softmax_options_are_refused() {
+    let transpose = |perm: &[i32], out: Vec<i32>| {
+        model(
+            vec![i32s(perm)],
+            vec![(vec![1, 2, 3], FLOAT32, None), (vec![perm.len() as i32], INT32, Some(0)), (out, FLOAT32, None)],
+            vec![(op::TRANSPOSE, vec![0, 1], vec![2], vec![])],
+            vec![0],
+            vec![2],
+        )
+    };
+    for perm in [&[0, 0, 1][..], &[0, 1], &[0, 1, 2, 3], &[0, 1, 5], &[0, -1, 2], &[i32::MIN, 1, 2]] {
+        refused(&transpose(perm, vec![1, 2, 3]), "bad permutation");
+    }
+    refused(&transpose(&[0, 2, 1], vec![1, 2, 3]), "permuted shape disagrees");
+    assert!(Model::read(&transpose(&[2, 0, 1], vec![3, 1, 2])).is_ok());
+    // A permutation that is not constant.
+    let runtime = model(
+        vec![],
+        vec![(vec![1, 2, 3], FLOAT32, None), (vec![3], INT32, None), (vec![1, 2, 3], FLOAT32, None)],
+        vec![(op::TRANSPOSE, vec![0, 1], vec![2], vec![])],
+        vec![0, 1],
+        vec![2],
+    );
+    refused(&runtime, "must be constant");
+    let sum = |axes: &[i32], keep: u8, out: Vec<i32>| {
+        model(
+            vec![i32s(axes)],
+            vec![(vec![2, 3], FLOAT32, None), (vec![axes.len() as i32], INT32, Some(0)), (out, FLOAT32, None)],
+            vec![(op::SUM, vec![0, 1], vec![2], vec![(0, V::Byte(keep))])],
+            vec![0],
+            vec![2],
+        )
+    };
+    for axes in [&[2][..], &[-3], &[i32::MAX], &[i32::MIN]] {
+        refused(&sum(axes, 1, vec![2, 1]), "bad axis");
+    }
+    refused(&sum(&[1], 0, vec![2, 1]), "reduced shape disagrees");
+    refused(&sum(&[1], 1, vec![2]), "reduced shape disagrees");
+    assert!(Model::read(&sum(&[1], 0, vec![2])).is_ok() && Model::read(&sum(&[-1, 1], 1, vec![2, 1])).is_ok());
+    let softmax = |beta: f32, out: Vec<i32>| {
+        model(
+            vec![],
+            vec![(vec![2, 3], FLOAT32, None), (out, FLOAT32, None)],
+            vec![(op::SOFTMAX, vec![0], vec![1], vec![(0, V::Int(beta.to_bits() as i32))])],
+            vec![0],
+            vec![1],
+        )
+    };
+    refused(&softmax(f32::NAN, vec![2, 3]), "beta");
+    refused(&softmax(f32::INFINITY, vec![2, 3]), "beta");
+    refused(&softmax(1.0, vec![3, 2]), "changes the shape");
+}
+
+#[test]
+fn resize_bilinear_and_nearest() {
+    let resize = |code: i32, opts: Vec<(usize, V)>, size: [i32; 2], out: Vec<i32>| {
+        model(
+            vec![i32s(&size)],
+            vec![(vec![1, 2, 2, 1], FLOAT32, None), (vec![2], INT32, Some(0)), (out, FLOAT32, None)],
+            vec![(code, vec![0, 1], vec![2], opts)],
+            vec![0],
+            vec![2],
+        )
+    };
+    let x = [0.0, 1.0, 2.0, 3.0];
+    let run = |m: Vec<u8>| Model::read(&m).unwrap().run(&[&x]).unwrap().remove(0);
+    // Half-pixel centres: output pixels 0…3 read input positions −¼, ¼, ¾, 1¼, clamped to the edges.
+    let y = run(resize(op::RESIZE_BILINEAR, vec![(3, V::Byte(1))], [4, 4], vec![1, 4, 4, 1]));
+    let row = [0.0, 0.25, 0.75, 1.0];
+    let want: Vec<f32> = [0.0, 0.5, 1.5, 2.0].iter().flat_map(|dy| row.iter().map(move |v| v + dy)).collect();
+    close(&y, &want);
+    // Without them: positions 0, ½, 1, 1½.
+    let y = run(resize(op::RESIZE_BILINEAR, vec![], [1, 4], vec![1, 1, 4, 1]));
+    close(&y, &[0.0, 0.5, 1.0, 1.0]);
+    for opts in [vec![], vec![(1, V::Byte(1))]] {
+        let y = run(resize(op::RESIZE_NEAREST_NEIGHBOR, opts, [4, 4], vec![1, 4, 4, 1]));
+        close(&y, &[0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 2.0, 2.0, 3.0, 3.0]);
+    }
+    // Shrinking: the nearest of 2 → 1 is the first pixel, or with half-pixel centres the second.
+    close(&run(resize(op::RESIZE_NEAREST_NEIGHBOR, vec![], [1, 1], vec![1, 1, 1, 1])), &[0.0]);
+    close(&run(resize(op::RESIZE_NEAREST_NEIGHBOR, vec![(1, V::Byte(1))], [1, 1], vec![1, 1, 1, 1])), &[3.0]);
+    refused(&resize(op::RESIZE_BILINEAR, vec![(2, V::Byte(1))], [4, 4], vec![1, 4, 4, 1]), "align_corners");
+    refused(&resize(op::RESIZE_NEAREST_NEIGHBOR, vec![(0, V::Byte(1))], [4, 4], vec![1, 4, 4, 1]), "align_corners");
+    refused(&resize(op::RESIZE_BILINEAR, vec![], [4, 3], vec![1, 4, 4, 1]), "size disagrees");
+    refused(&resize(op::RESIZE_BILINEAR, vec![], [-4, 4], vec![1, 4, 4, 1]), "size disagrees");
+    refused(&resize(op::RESIZE_BILINEAR, vec![], [4, 4], vec![1, 4, 4, 2]), "unexpected resize shapes");
+    refused(&resize(op::RESIZE_BILINEAR, vec![], [4, 4], vec![1, 4, 4]), "unexpected resize shapes");
+}
+
+/// TRANSPOSE_CONV: inputs output shape, OHWI weights, image, bias.
+fn transpose_conv_model(declared: [i32; 4], weights: (Vec<i32>, Vec<f32>), padding: u8, stride: i32) -> Vec<u8> {
+    let out = declared.to_vec();
+    model(
+        vec![i32s(&declared), f32s(&weights.1), f32s(&[0.5])],
+        vec![(vec![4], INT32, Some(0)), (weights.0, FLOAT32, Some(1)), (vec![1, 2, 2, 1], FLOAT32, None), (vec![1], FLOAT32, Some(2)), (out, FLOAT32, None)],
+        vec![(op::TRANSPOSE_CONV, vec![0, 1, 2, 3], vec![4], window_opts(padding, stride))],
+        vec![2],
+        vec![4],
+    )
+}
+
+#[test]
+fn transpose_conv_paints_and_overlaps() {
+    let x = [1.0, 2.0, 3.0, 4.0];
+    let w = vec![1.0, 10.0, 100.0, 1000.0];
+    // Stride 2, "same": each input pixel paints its own 2×2 block.
+    let m = Model::read(&transpose_conv_model([1, 4, 4, 1], (vec![1, 2, 2, 1], w.clone()), 0, 2)).unwrap();
+    let c = m.cost().unwrap();
+    assert_eq!((c.scratch, c.macs, c.kernel), (16, 16 + 16 * 4, 2));
+    let y = m.run(&[&x]).unwrap().remove(0);
+    let mut want = vec![0.0f32; 16];
+    for (iy, ix) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        for (ky, kx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            want[(2 * iy + ky) * 4 + 2 * ix + kx] = x[iy * 2 + ix] * w[ky * 2 + kx] + 0.5;
+        }
+    }
+    close(&y, &want);
+    // Stride 1, "valid": 2×2 windows overlap on a 3×3 output.
+    let m = Model::read(&transpose_conv_model([1, 3, 3, 1], (vec![1, 2, 2, 1], w.clone()), 1, 1)).unwrap();
+    let y = m.run(&[&x]).unwrap().remove(0);
+    let mut want = vec![0.5f32; 9];
+    for (iy, ix) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        for (ky, kx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            want[(iy + ky) * 3 + ix + kx] += x[iy * 2 + ix] * w[ky * 2 + kx];
+        }
+    }
+    close(&y, &want);
+}
+
+/// k = 3, stride 2, "same" on a 4×4 output: the forward convolution's total padding is 1, odd, and
+/// TensorFlow puts the extra pixel after the image (top / left padding 0), so input pixel (i, j)
+/// paints output rows 2i…2i+2 and columns 2j…2j+2, cropped to 4×4. Values computed by hand.
+#[test]
+fn transpose_conv_with_odd_total_padding() {
+    let x = [1.0, 2.0, 3.0, 4.0];
+    let w: Vec<f32> = (0..9).map(|i| (1u32 << i) as f32).collect();
+    let m = Model::read(&transpose_conv_model([1, 4, 4, 1], (vec![1, 3, 3, 1], w), 0, 2)).unwrap();
+    let y = m.run(&[&x]).unwrap().remove(0);
+    #[rustfmt::skip]
+    let want = [
+        1.0, 2.0, 6.0, 4.0,
+        8.0, 16.0, 48.0, 32.0,
+        67.0, 134.0, 400.0, 264.0,
+        24.0, 48.0, 128.0, 64.0,
+    ];
+    close(&y, &want.map(|v| v + 0.5));
+}
+
+/// Zero-sized dimensions count as one value in the tensor size check: operators that walk them
+/// refuse them at load instead of allocating or looping over 2^28 empty rows.
+#[test]
+fn zero_sized_dimensions_are_refused_quickly() {
+    let t = std::time::Instant::now();
+    let big: i32 = 1 << 28;
+    let resize = model(
+        vec![i32s(&[0, big])],
+        vec![(vec![1, 2, 2, 1], FLOAT32, None), (vec![2], INT32, Some(0)), (vec![1, 0, big, 1], FLOAT32, None)],
+        vec![(op::RESIZE_BILINEAR, vec![0, 1], vec![2], vec![])],
+        vec![0],
+        vec![2],
+    );
+    refused(&resize, "unexpected resize shapes");
+    let transpose = model(
+        vec![i32s(&[1, 0])],
+        vec![(vec![big, 0], FLOAT32, None), (vec![2], INT32, Some(0)), (vec![0, big], FLOAT32, None)],
+        vec![(op::TRANSPOSE, vec![0, 1], vec![2], vec![])],
+        vec![0],
+        vec![2],
+    );
+    refused(&transpose, "zero-sized");
+    let sum = model(
+        vec![i32s(&[1])],
+        vec![(vec![big, 0], FLOAT32, None), (vec![1], INT32, Some(0)), (vec![big], FLOAT32, None)],
+        vec![(op::SUM, vec![0, 1], vec![2], vec![])],
+        vec![0],
+        vec![2],
+    );
+    refused(&sum, "zero-sized");
+    // A wide resize's tap tables count as working space.
+    let wide = model(
+        vec![i32s(&[1, 1 << 22])],
+        vec![(vec![1, 2, 2, 1], FLOAT32, None), (vec![2], INT32, Some(0)), (vec![1, 1, 1 << 22, 1], FLOAT32, None)],
+        vec![(op::RESIZE_NEAREST_NEIGHBOR, vec![0, 1], vec![2], vec![])],
+        vec![0],
+        vec![2],
+    );
+    refused(&wide, "working space");
+    assert!(t.elapsed().as_secs() < 2, "{:?}", t.elapsed());
+    // `rows` walks nothing when a dimension is empty.
+    let mut n = 0;
+    rows(&[1 << 28, 0], |_| n += 1);
+    rows(&[0, 3], |_| n += 1);
+    assert_eq!(n, 0);
+}
+
+#[test]
+fn bad_transpose_convs_are_refused() {
+    let w = || (vec![1, 2, 2, 1], vec![1.0; 4]);
+    refused(&transpose_conv_model([1, 4, 4, 1], (vec![2, 2, 2, 1], vec![1.0; 8]), 0, 2), "unexpected filter shape");
+    // The declared output shape tensor must be the output's.
+    let mut m = transpose_conv_model([1, 4, 4, 1], w(), 0, 2);
+    // The buffers come last in the file (the output tensor's shape holds the same values earlier).
+    let at = m.windows(16).rposition(|c| c == i32s(&[1, 4, 4, 1]).as_slice()).unwrap();
+    m[at + 4..at + 8].copy_from_slice(&5i32.to_le_bytes());
+    refused(&m, "disagrees with the declared one");
+    // A 5×5 output of a stride-2 "same" transposed convolution has a 3×3 input, not 2×2.
+    refused(&transpose_conv_model([1, 5, 5, 1], w(), 0, 2), "disagrees with the padding");
+    refused(&transpose_conv_model([1, 4, 4, 1], w(), 7, 2), "bad window");
+    refused(&transpose_conv_model([1, 4, 4, 1], w(), 0, 0), "bad stride");
+    let k = MAX_KERNEL as i32 + 1;
+    refused(&transpose_conv_model([1, k + 1, k + 1, 1], (vec![1, k, k, 1], vec![0.0; (k * k) as usize]), 1, 1), "kernel is too large");
+}
+
 /// The official face models (`EFFECTCRAFT_FACE_LANDMARKER` = path to `face_landmarker.task`)
 /// fit every budget with wide headroom.
 #[test]

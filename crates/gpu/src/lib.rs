@@ -73,6 +73,7 @@ mod fx_noise;
 mod fx_particles;
 mod fx_pixel2;
 mod fx_sim;
+mod fx_skin;
 mod fx_stylize;
 mod fx_text;
 mod fx_time;

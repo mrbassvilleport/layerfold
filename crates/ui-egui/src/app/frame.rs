@@ -268,6 +268,12 @@ impl EffectcraftApp {
             self.session.poll_roto(true);
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        // Skin Retouch: finish clip analyses, start queued ones, follow the loaded models. A
+        // dialog's Cancel may put the project back as it was when it opened: results wait.
+        self.session.skin.hold = self.dialog.is_some();
+        if self.session.poll_skin(true) || self.session.skin.job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         // Roto Brush propagation and Object Matte tracking / Freeze: finish jobs (a Freeze writes
         // its mattes) and start queued ones in the background.
         if self.session.roto_job.is_some() || !self.session.roto_pending.is_empty() {

@@ -1625,18 +1625,25 @@ fn rotated_mp4_matches_reference_orientation() {
     if h264_encoder() != Some("libx264") {
         return;
     }
-    let Some(p) = try_ffmpeg_fixture(
-        "h264_rotate_90.mp4",
-        &["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=0.5", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-metadata:s:v:0", "rotate=90"],
-    ) else {
-        return;
-    };
-    let f = probe(&p).expect("probe rotated mp4");
-    assert_eq!((f.width, f.height), (180, 320), "90-degree rotated mp4 swaps width and height");
-    let pool = MediaPool::new();
-    let img = pool.frame_at(&f, Tick::ZERO).expect("rotated frame");
-    assert_eq!((img.width, img.height), (180, 320));
-    assert!(psnr(&img, &reference_frame(&p, 0)) > 35.0, "rotated frame pixels match ffmpeg auto-rotated reference");
+    let video = ["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=0.5", "-c:v", "libx264", "-pix_fmt", "yuv420p"];
+    let Some(flat) = try_ffmpeg_fixture("h264_rotate_none.mp4", &video) else { return };
+    let flat = flat.to_str().expect("utf-8 path");
+    for (turn, tag, size) in [("-90", "rotate=90", (180, 320)), ("90", "rotate=270", (180, 320)), ("180", "rotate=180", (320, 180))] {
+        // ffmpeg 8 no longer turns the `rotate` tag into a display matrix, and versions before 6 have no
+        // `-display_rotation`: those take the tag, whose angle runs the other way.
+        let name = format!("h264_display_rotation_{turn}.mp4");
+        let tagged = [&video[..], &["-metadata:s:v:0", tag]].concat();
+        let Some(p) = try_ffmpeg_fixture(&name, &["-display_rotation:v:0", turn, "-i", flat, "-c", "copy"]).or_else(|| try_ffmpeg_fixture(&name, &tagged))
+        else {
+            return;
+        };
+        let f = probe(&p).expect("probe rotated mp4");
+        assert_eq!((f.width, f.height), size, "mp4 turned by {turn} degrees");
+        let pool = MediaPool::new();
+        let img = pool.frame_at(&f, Tick::ZERO).expect("rotated frame");
+        assert_eq!((img.width, img.height), size);
+        assert!(psnr(&img, &reference_frame(&p, 0)) > 35.0, "frame turned by {turn} matches ffmpeg auto-rotated reference");
+    }
 }
 
 #[test]
@@ -1742,6 +1749,10 @@ fn assert_matroska_cold_seek_codec_delay(delay_ns: i64) {
     assert_eq!(seek, sequential, "cold seek must not shift the signal boundary");
 }
 
+/// RMS of ffmpeg's `sine` source (peak 1/8). It is mono, and mono footage plays at its own level on both
+/// sides; the 0.0625 of the stereo fixtures is that less the 3 dB ffmpeg's `-ac 2` takes off.
+const MONO_SINE_RMS: f32 = 0.0884;
+
 #[test]
 fn matroska_opus_audio_timing_and_seek() {
     let Some(p) = try_ffmpeg_fixture(
@@ -1769,11 +1780,11 @@ fn matroska_opus_audio_timing_and_seek() {
     let start_audio = pool.audio_samples(&f, Tick::ZERO, 4800, 48_000);
     assert_eq!(start_audio.len(), 9600);
     let rms_start = (start_audio.iter().map(|v| v * v).sum::<f32>() / start_audio.len() as f32).sqrt();
-    assert!((rms_start - 0.0625).abs() < 0.02, "opus audio at t=0 rms {rms_start}");
+    assert!((rms_start - MONO_SINE_RMS).abs() < 0.02, "opus audio at t=0 rms {rms_start}");
     let seek_audio = pool.audio_samples(&f, Tick(TICKS_PER_SECOND / 2), 4800, 48_000);
     assert_eq!(seek_audio.len(), 9600);
     let rms_seek = (seek_audio.iter().map(|v| v * v).sum::<f32>() / seek_audio.len() as f32).sqrt();
-    assert!((rms_seek - 0.0625).abs() < 0.02, "opus audio after seek rms {rms_seek}");
+    assert!((rms_seek - MONO_SINE_RMS).abs() < 0.02, "opus audio after seek rms {rms_seek}");
 }
 
 #[test]
@@ -1799,7 +1810,7 @@ fn audio_only_isobmff_and_matroska_route_through_craft_audio() {
         assert_eq!(start.len(), 9600);
         assert_eq!(seek.len(), 9600);
         let rms_seek = (seek.iter().map(|v| v * v).sum::<f32>() / seek.len() as f32).sqrt();
-        assert!((rms_seek - 0.0625).abs() < 0.02, "{file} seek rms {rms_seek}");
+        assert!((rms_seek - MONO_SINE_RMS).abs() < 0.02, "{file} seek rms {rms_seek}");
     }
 }
 

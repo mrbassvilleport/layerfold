@@ -61,6 +61,13 @@ impl Session {
                 self.camera_pending.push(w);
             }
         }
+        // So are Skin Retouch's spots.
+        for w in crate::skin_spots::invalidate(&before, &mut p) {
+            self.skin.forget(w);
+            if !self.skin.pending.contains(&w) {
+                self.skin.pending.push(w);
+            }
+        }
         // Roto Brush Input Keys follow the frames; edited instances propagate again.
         for r in roto::sync(&before, &mut p) {
             if !self.roto_pending.contains(&r) {
@@ -158,6 +165,7 @@ impl Session {
         self.keep_view_settings(&cur);
         self.history.merge_key = None;
         self.sanitize_after_replacement(edited.as_ref());
+        self.settle_skin(Some(&cur));
         self.bump();
         commands::keep_crypto_probe(self, probe, &cur);
         self.history.redo.push((label, cur));
@@ -179,6 +187,7 @@ impl Session {
         self.keep_view_settings(&cur);
         self.history.merge_key = None;
         self.sanitize_after_replacement(edited.as_ref());
+        self.settle_skin(Some(&cur));
         self.bump();
         commands::keep_crypto_probe(self, probe, &cur);
         self.history.undo.push((label, cur));
@@ -228,6 +237,10 @@ impl Session {
         self.stop_roto();
         self.roto_job = None;
         self.roto_pending.clear();
+        self.stop_skin();
+        // Also forgets the models last seen: the next poll checks the opened project's analyses
+        // against the loaded models in an undo step of its own.
+        self.skin = Default::default();
         self.drop_tasks();
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
         p.fix_next_id();

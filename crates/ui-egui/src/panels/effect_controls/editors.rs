@@ -28,6 +28,96 @@ pub(super) fn warp_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui:
     p.text(pos2(r.min.x + 24.0, r.min.y + 38.0), Align2::LEFT_CENTER, status, Tokens::ui(11.5), t.text_dim);
 }
 
+/// Skin Retouch's Analyze / Cancel buttons, the Edit Spots toggle (the viewer's mode for choosing
+/// blemishes by hand, [`crate::panels::skin_spots_tool`]) and the status of its clip analysis (the
+/// blemishes it heals and leaves alone, the ones chosen by hand and the marks kept); without its trained models the
+/// line says so first.
+pub(super) fn skin_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, _p: &egui::Painter, layer: &Layer, g: &PropGroup, r: Rect, actions: &mut Actions) {
+    use effectcraft_engine::models::{SKIN_FAILED, SKIN_LOADING};
+    let t = app.tokens;
+    let running = app.session.skin_target().is_some_and(|(_, l, u)| l == layer.id && u == g.uid) && app.session.is_skin_analyzing();
+    // This instance's job that only follows its hand-made spots gives way to the full analysis
+    // asked for (the engine replaces it); any other job makes Analyze wait.
+    let follows_only = running && app.session.skin_progress().is_some_and(|p| p.track_only);
+    let busy = app.session.is_skin_analyzing() && !follows_only;
+    let b1 = Rect::from_min_size(pos2(r.min.x + 24.0, r.min.y + 4.0), vec2(84.0, 22.0));
+    // Edit Spots second, so it fits a narrow panel; Cancel only shows while the job runs.
+    let b3 = Rect::from_min_size(pos2(b1.max.x + 8.0, b1.min.y), vec2(104.0, 22.0));
+    let b2 = Rect::from_min_size(pos2(b3.max.x + 8.0, b1.min.y), vec2(84.0, 22.0));
+    if widgets::text_button(ui, b1, crate::i18n::tr("Analyze"), false, &t, egui::Id::unique(("skin-analyze", g.uid))).clicked() && !busy {
+        actions.push(("skin.analyze".into(), json!({"layer": layer.id.0, "effect": g.uid})));
+    }
+    app.auto.add(&format!("effectControls.skin.{}.analyze", g.uid), b1, "Analyze");
+    if running {
+        if widgets::text_button(ui, b2, crate::i18n::tr("Cancel"), false, &t, egui::Id::unique(("skin-cancel", g.uid))).clicked() {
+            actions.push(("skin.cancel".into(), json!({})));
+        }
+        app.auto.add(&format!("effectControls.skin.{}.cancel", g.uid), b2, "Cancel");
+    }
+    // Edit Spots: a toggle, lit while the viewer's mode is armed for this instance.
+    let editing = crate::panels::skin_spots_tool::armed(app, layer.id.0, g.uid);
+    if widgets::text_button(ui, b3, crate::i18n::tr("Edit Spots"), editing, &t, egui::Id::unique(("skin-edit-spots", g.uid))).clicked() {
+        crate::panels::skin_spots_tool::toggle(app, layer, g.uid, &g.name);
+    }
+    app.auto.add(&format!("effectControls.skin.{}.editSpots", g.uid), b3, if editing { "Edit Spots (on)" } else { "Edit Spots" });
+    let queued = app.session.skin.retrack.iter().any(|(_, l, u)| *l == layer.id && *u == g.uid);
+    // The models notice itself is the warning sign's tooltip after the effect's name: here a short form.
+    let status = match (app.session.skin_progress(), app.session.skin_analysis_blocked()) {
+        // (`SkinProgress::banner`'s words)
+        (Some(pr), _) if running && pr.track_only => match pr.step {
+            6 => crate::i18n::tr_args("Following your spots: {}%", &[&pr.percent()]),
+            _ => crate::i18n::tr_args("Looking at the faces for your spots: {}%", &[&pr.percent()]),
+        },
+        (Some(pr), _) if running => match pr.step {
+            2 => crate::i18n::tr("Finding blemishes (step 2 of 5)...").to_string(),
+            3 => crate::i18n::tr_args("Following blemishes (step 3 of 5): {}%", &[&pr.percent()]),
+            6 => crate::i18n::tr_args("Following your spots: {}%", &[&pr.percent()]),
+            4 | 5 => crate::i18n::tr_args("Checking blemishes (step {} of 5): {}%", &[&pr.step, &pr.percent()]),
+            _ => crate::i18n::tr_args("Looking at the faces (step 1 of 5): {}%", &[&pr.percent()]),
+        },
+        (_, Some(n)) if n == SKIN_LOADING => crate::i18n::tr("The trained models are loading...").to_string(),
+        (_, Some(n)) if n == SKIN_FAILED => crate::i18n::tr("The trained models failed to load: see Settings ▸ Skin Retouch").to_string(),
+        (_, Some(_)) => crate::i18n::tr("Needs two trained models: Settings ▸ Skin Retouch").to_string(),
+        _ if queued => crate::i18n::tr("Waiting to follow your spots...").to_string(),
+        // The blemishes it heals, and those the fit leaves alone in every frame (their circles
+        // in Edit Spots say why).
+        _ => match (effectcraft_engine::skin_spots::healed_spots(g), effectcraft_engine::skin_spots::left_alone_spots(g)) {
+            (Some(0), 0) => crate::i18n::tr("Analysis complete: no blemishes found").to_string(),
+            (Some(n), 0) => crate::i18n::tr_args("Analysis complete, blemishes healed: {}", &[&n]),
+            (Some(n), left) => {
+                format!("{} · {}", crate::i18n::tr_args("Analysis complete, blemishes healed: {}", &[&n]), crate::i18n::tr_args("left alone: {}", &[&left]))
+            }
+            (None, _) if app.session.skin.pending.iter().any(|(_, l, u)| *l == layer.id && *u == g.uid) => crate::i18n::tr("Waiting to analyze").to_string(),
+            (None, _) => crate::i18n::tr("Not analyzed: click Analyze").to_string(),
+        },
+    };
+    // The spots chosen by hand and the marks kept (moles and the user's own; `skin.status`' manual,
+    // kept, untracked), after it.
+    let choices = effectcraft_engine::skin_spots::choices_of(g);
+    let kept = effectcraft_engine::skin_spots::kept_spots(g);
+    let mut parts = vec![status];
+    if !choices.manual.is_empty() {
+        parts.push(crate::i18n::tr_args("by hand: {}", &[&choices.manual.len()]));
+    }
+    if kept > 0 {
+        parts.push(crate::i18n::tr_args("kept: {}", &[&kept]));
+    }
+    // Left unfollowed with no job to follow them (a cancelled one): only Analyze does.
+    let pending = app.session.skin.pending.iter().any(|(_, l, u)| *l == layer.id && *u == g.uid);
+    let waits = running || queued || pending || app.session.skin_analysis_blocked().is_some();
+    let untracked = if waits || choices.manual.is_empty() { 0 } else { effectcraft_engine::skin_spots::untracked(g).len() };
+    if untracked > 0 {
+        parts.push(crate::i18n::tr_args("not followed yet: {} (click Analyze)", &[&untracked]));
+    }
+    let status = parts.join(" · ");
+    // Truncated with "…" (full text on hover): the longer translations do not fit a narrow panel.
+    let sr = Rect::from_min_max(pos2(r.min.x + 24.0, r.min.y + 30.0), pos2((r.max.x - 4.0).max(r.min.x + 48.0), r.min.y + 46.0));
+    let text = egui::RichText::new(&status).font(Tokens::ui(11.5)).color(t.text_dim);
+    let mut line = ui.new_child(egui::UiBuilder::new().max_rect(sr).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    line.add(egui::Label::new(text).truncate());
+    app.auto.add(&format!("effectControls.skin.{}.status", g.uid), sr, &status);
+}
+
 /// Roto Brush & Refine Edge: Freeze / Unfreeze and Propagate buttons and the segmentation status.
 pub(super) fn roto_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, layer: &Layer, g: &PropGroup, r: Rect, actions: &mut Actions) {
     use effectcraft_engine::effects::roto as fx;
@@ -113,7 +203,7 @@ pub(super) fn editor_height(effect: &str, g: &PropGroup, width: f32) -> f32 {
             crate::panels::fx_editors::header_height(effect, g, width)
         }
         "ec.color.curves" => 34.0 + curves_size(width) + 26.0,
-        effectcraft_engine::effects::warp_stab::ID => 50.0,
+        effectcraft_engine::effects::warp_stab::ID | effectcraft_engine::effects::skin_retouch::ID => 50.0,
         effectcraft_engine::effects::camera_tracker::ID => crate::panels::camera_tracker_ui::editor_height(g),
         effectcraft_engine::effects::roto::ID | effectcraft_engine::effects::object_matte::ID => 50.0,
         "ec.color.levels" | "ec.color.levelsic" => 34.0 + 80.0 + 58.0,

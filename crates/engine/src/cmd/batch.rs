@@ -68,6 +68,14 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let label = str_p(p, "label").unwrap_or("Batch").to_string();
     let atomic = p.get("atomic").and_then(Value::as_bool).unwrap_or(true);
     let (project, history, state) = (s.project.clone(), s.history.clone(), s.state.clone());
+    // What the steps are folded from: the project before the first step that records an undo
+    // step. A step can change the project outside the history first (a Skin Retouch analysis
+    // that ends in `skin.analyze {wait}` or is written by `skin.status`), after which no undo
+    // entry holds the pre-batch project.
+    let mut fold_from = project.clone();
+    let mut recorded = false;
+    let top = |s: &Session| (s.history.undo.len(), s.history.undo.last().map(|(_, p)| Arc::as_ptr(p)));
+    let top0 = top(s);
     // Rolled-back steps may have queued events (an `OpenComp`, a Toast) for the state that is
     // about to be dropped: the UI must not act on them.
     let event_mark = s.events.len();
@@ -86,7 +94,13 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             s.execute_checked(id, params)
         };
         match run(s, &results) {
-            Ok(r) => results.push(r),
+            Ok(r) => {
+                results.push(r);
+                recorded |= top(s) != top0;
+                if !recorded {
+                    fold_from = s.project.clone();
+                }
+            }
             Err(e) => {
                 let id = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or("?");
                 let note = if atomic {
@@ -99,23 +113,26 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     // failed batch did not advance it, so its value stays exactly as it was.
                     let edited = crate::commands::text_edit::active_editor_snapshot(s);
                     let interim_revision = s.ime_revision;
-                    s.project = project;
+                    let dropped = std::mem::replace(&mut s.project, project);
                     s.history = history;
                     s.state = state;
                     s.events.truncate(event_mark);
                     s.sanitize_after_replacement(edited.as_ref());
                     s.ime_revision = s.ime_revision.max(interim_revision);
+                    // A Skin Retouch analysis written during the batch is not the batch's to
+                    // take back: it is kept (or queued again), as after an undo.
+                    s.settle_skin(Some(&dropped));
                     s.bump();
                     "; the batch was rolled back (nothing changed)".to_string()
                 } else {
-                    fold(s, &project, &label);
+                    fold(s, &fold_from, &label);
                     format!("; steps 1–{i} were applied")
                 };
                 return Err(EngineError::Other(format!("step {} ({id}): {e}{note}", i + 1)));
             }
         }
     }
-    fold(s, &project, &label);
+    fold(s, &fold_from, &label);
     Ok(json!({"steps": results.len(), "results": results}))
 }
 

@@ -580,10 +580,14 @@ fn models_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut
     let (prefix, user) = match task {
         Task::Mask => ("roto", "Roto Brush"),
         Task::Face => ("face", "Face tracking"),
+        Task::Skin => ("skin", "Skin Retouch"),
     };
+    let skin = task == Task::Skin;
     let Ok(info) = app.session.execute(&format!("{prefix}.models"), json!({})) else { return };
     let web = cfg!(target_arch = "wasm32");
     let busy = info["busy"].as_str().map(str::to_string);
+    let face_installed = info["faceLandmarker"]["installed"].as_bool().unwrap_or(false);
+    let skin_failed = skin && info["loadError"].is_string();
     for m in info["models"].as_array().into_iter().flatten() {
         let id = m["id"].as_str().unwrap_or_default().to_string();
         let name = m["name"].as_str().unwrap_or_default();
@@ -593,21 +597,37 @@ fn models_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut
         ui.add_space(6.0);
         egui::Frame::new().fill(t.field_bg).corner_radius(6.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let r = ui.radio(selected, RichText::new(name).font(Tokens::semibold(12.5)));
-                reg(app, &format!("settings.{prefix}.model.{id}"), &r, name);
-                if r.clicked() && !selected {
-                    acts.push(Act::Run(format!("{prefix}.model.select"), json!({"id": id})));
+            // (wrapped: a long state, or its translation, would widen the page past its edge)
+            ui.horizontal_wrapped(|ui| {
+                if skin {
+                    // Nothing to choose: the installed model is used.
+                    ui.label(RichText::new(name).font(Tokens::semibold(12.5)));
+                } else {
+                    let r = ui.radio(selected, RichText::new(name).font(Tokens::semibold(12.5)));
+                    reg(app, &format!("settings.{prefix}.model.{id}"), &r, name);
+                    if r.clicked() && !selected {
+                        acts.push(Act::Run(format!("{prefix}.model.select"), json!({"id": id})));
+                    }
                 }
                 let state = match (active, installed, selected) {
                     (true, _, _) => "In use".to_string(),
+                    (false, true, _) if skin && busy.is_some() => "Loading…".to_string(),
+                    (false, true, _) if skin && !face_installed => tr("Installed: waiting for the Face Landmarker").to_string(),
+                    (false, true, _) if skin_failed => tr("Installed, but failed to load").to_string(),
+                    (false, false, _) if skin => "Not installed".to_string(),
                     _ if classic => "Built in".to_string(),
                     (false, true, true) if busy.is_some() => "Loading…".to_string(),
                     (false, true, _) => "Installed".to_string(),
                     (false, false, true) => format!("Not installed: {user} uses the classic engine"),
                     _ => "Not installed".to_string(),
                 };
-                ui.label(RichText::new(state).color(if active { t.accent } else { t.text_dim }));
+                ui.label(RichText::new(state).color(if active {
+                    t.accent
+                } else if skin_failed && installed {
+                    t.danger
+                } else {
+                    t.text_dim
+                }));
             });
             ui.label(RichText::new(m["description"].as_str().unwrap_or_default()).color(t.text_dim));
             if let Some(hint) = m["hint"].as_str() {
@@ -665,6 +685,9 @@ fn models_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut
             });
         });
     }
+    if skin {
+        skin_face_ui(app, ui, t, acts, &info["faceLandmarker"], web);
+    }
     if let Some(b) = &busy {
         ui.horizontal(|ui| {
             ui.spinner();
@@ -680,6 +703,42 @@ fn models_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut
     } else if let Some(f) = info["folder"].as_str() {
         ui.label(RichText::new(tr_args("Models folder: {}", &[&f])).color(t.text_faint));
     }
+}
+
+/// Settings ▸ Skin Retouch: whether the effect's other model, Face Tracking's Face Landmarker
+/// (`face.model.*`), is installed, and Download / Install from File when it is not. Installing it
+/// does not change which engine face tracking uses. Automation ids:
+/// `settings.skin.faceLandmarker.download`, `settings.skin.faceLandmarker.install`.
+fn skin_face_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut Vec<Act>, face: &Value, web: bool) {
+    ui.add_space(6.0);
+    if face["installed"].as_bool().unwrap_or(false) {
+        ui.label(RichText::new(tr("Face Landmarker (Settings ▸ Face Tracking): installed")).color(t.text_dim));
+        return;
+    }
+    ui.label(
+        RichText::new(tr(
+            "Skin Retouch also needs the Face Landmarker, Face Tracking's model: it is not installed. Installing it here does not change which engine face tracking uses.",
+        ))
+        .color(t.warning),
+    );
+    if web {
+        return;
+    }
+    let id = face["id"].as_str().unwrap_or_default().to_string();
+    ui.horizontal(|ui| {
+        if face["url"].as_str().is_some_and(|url| !url.is_empty()) {
+            let r = ui.button(tr("Download Face Landmarker"));
+            reg(app, "settings.skin.faceLandmarker.download", &r, "Download Face Landmarker");
+            if r.clicked() {
+                acts.push(Act::Run("face.model.download".into(), json!({"id": id})));
+            }
+        }
+        let r = ui.button(tr("Install Face Landmarker from File…"));
+        reg(app, "settings.skin.faceLandmarker.install", &r, "Install Face Landmarker from File");
+        if r.clicked() {
+            acts.push(Act::PickModel(Task::Face));
+        }
+    });
 }
 
 /// Settings ▸ Plug-in Library (`library.*`): search the community catalog, install, update and
@@ -1227,7 +1286,11 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 let mut exts: Vec<&str> = effectcraft_engine::segment::models(task).filter_map(|m| m.file_name.rsplit_once('.').map(|x| x.1)).collect();
                 exts.dedup();
                 let picked = app.hooks.pick_files.as_ref().map(|f| f(&exts)).unwrap_or_default();
-                let cmd = if task == Task::Face { "face.model.install" } else { "roto.model.install" };
+                let cmd = match task {
+                    Task::Mask => "roto.model.install",
+                    Task::Face => "face.model.install",
+                    Task::Skin => "skin.model.install",
+                };
                 if let Some(path) = picked.into_iter().next()
                     && let Err(e) = crate::menus::invoke(app, ctx, cmd, json!({"path": path}))
                 {
@@ -1339,6 +1402,30 @@ mod tests {
             assert!(app.auto.find(&format!("settings.roto.install.{id}")).is_some());
             assert_eq!(app.auto.find(&format!("settings.roto.source.{id}")).unwrap().label, "model.safetensors");
         }
+        assert!(actions.is_empty());
+    }
+
+    /// Settings ▸ Skin Retouch has nothing to select: the model offers Download and Install from
+    /// File, and the missing Face Landmarker can be installed from the same page.
+    #[test]
+    fn skin_settings_offer_both_models_without_a_choice() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let tokens = app.tokens;
+        let mut actions = vec![];
+        let mut output = ctx
+            .run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 1200.0))), ..Default::default() }, |ui| {
+                models_ui(&mut app, ui, &tokens, &mut actions, Task::Skin)
+            });
+        output.textures_delta.clear();
+        let id = "mediapipe-selfie-multiclass";
+        assert!(app.auto.find(&format!("settings.skin.model.{id}")).is_none(), "no radio: nothing to choose");
+        assert!(app.auto.find("settings.skin.model.classical").is_none(), "no classic engine");
+        for element in [format!("settings.skin.download.{id}"), format!("settings.skin.install.{id}"), "settings.skin.faceLandmarker.install".to_string()] {
+            assert!(app.auto.find(&element).is_some(), "{element}");
+        }
+        assert!(app.auto.find("settings.skin.faceLandmarker.download").is_some());
         assert!(actions.is_empty());
     }
 

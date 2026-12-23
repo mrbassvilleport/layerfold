@@ -264,6 +264,11 @@ Commands (CLI, MCP, control channel):
   settings, each with a `.NOTICE.txt` naming its authors and licence
 - `face.model` (Settings ▸ Face Tracking): the model face tracking uses, `classical` (built in) or
   `mediapipe-face` (once installed); the same page of models (`face.models` / `face.model.*`)
+- Settings ▸ Skin Retouch has no setting: the Skin Retouch effect uses MediaPipe Multiclass Selfie
+  Segmentation as soon as it and the Face Landmarker file are both installed (`skin.models` /
+  `skin.model.*`; the page also offers the Face Landmarker's Download and Install from File…,
+  which leave `face.model` as it is). Without both, or when they failed to load (the page then
+  says so and shows the error), the effect leaves the image unchanged
 
 ### Display-only settings
 

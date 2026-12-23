@@ -1,6 +1,6 @@
 [package]
 name = "effectcraft-segment"
-description = "Swappable trained models for Roto Brush and face tracking: the MaskModel and FaceModel interfaces, a registry of open-licensed models, PyTorch checkpoint and TensorFlow Lite readers, a pure-Rust MobileSAM and MediaPipe Face Landmarker"
+description = "Swappable trained models for Roto Brush, face tracking and skin retouching: the MaskModel, FaceModel and SkinModel interfaces, a registry of open-licensed models, PyTorch checkpoint and TensorFlow Lite readers, a pure-Rust MobileSAM, MediaPipe Face Landmarker and multiclass selfie segmentation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

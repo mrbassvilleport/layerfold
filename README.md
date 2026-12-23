@@ -11,9 +11,20 @@
 
 ## What it adds
 
-Layerfold is EffectCraft 0.26.0 with changes to how the timeline works. Compositions, the 308 effects, 3D,
-expressions and export all come from EffectCraft. The animations below were filmed from the program
-itself, with only the cursor and the caption added on top. [CHANGES.md](CHANGES.md) has the full list.
+Layerfold is EffectCraft 0.26.0 with changes to how the timeline works. Compositions, the 309 effects (all but Skin
+Retouch), 3D, expressions and export come from EffectCraft. The animations below come from the program
+itself, with only cursors, captions and the before/after line added on top. [CHANGES.md](CHANGES.md) has the full list.
+
+### Skin Retouch
+
+An effect that smooths skin, evens its colour and takes pimples out of the whole clip, while moles, eyes,
+brows, lips and hair stay as they are. It finds the marks itself, and a click in the viewer changes its mind
+about any of them. It works on your computer and needs two MediaPipe models, which Settings downloads when you ask.
+
+![A turning face, with a line moving between the original and the retouched picture](docs/images/skin-retouch/before-after.webp)
+
+The person is AI-generated. [More about Skin Retouch](docs/skin-retouch.md): how to use it, how it works and
+what it can't do yet.
 
 ### Layer groups
 
@@ -125,6 +136,7 @@ EffectCraft are better proposed there, so everyone gets them.
 |---|---|
 | `crates/`, `apps/` | The program. Most of our changes are in `crates/ui-egui/` and `crates/engine/` |
 | `editor/` | Our build scripts, installer and demo filming |
+| `docs/skin-retouch.md` | Skin Retouch, with pictures |
 | `docs/`, `ROADMAP.md` | Inherited from EffectCraft. They describe the original product and are kept as reference |
 
 ## License and credits

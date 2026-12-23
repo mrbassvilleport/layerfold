@@ -1,6 +1,7 @@
 # effectcraft-segment
 
-Trained models for Roto Brush and face tracking, each kind behind one swappable interface.
+Trained models for Roto Brush, face tracking and skin retouching, each kind behind one swappable
+interface.
 
 - **`MaskModel`**: what Roto Brush asks of a model: given a frame and prompts (foreground /
   background points, a box, a prior mask), the foreground probability of every pixel. Roto Brush
@@ -10,6 +11,9 @@ Trained models for Roto Brush and face tracking, each kind behind one swappable 
   then follow it from frame to frame. A model reports its own points plus a `Topology` naming
   which are the tracker's landmarks and which trace the face outline, so the tracker never
   depends on one model's layout. The classical face tracker stays built in as the fallback.
+- **`selfie::SkinModel`**: what skin retouching asks of a model: the background, hair, body-skin,
+  face-skin, clothes and accessory confidences (bytes, 256×256 planes) of a head-and-shoulders
+  region of a frame.
 - **`MODELS`**: the registry. Every entry must be open source under a licence compatible with
   EffectCraft's MIT OR Apache-2.0 (`ALLOWED_LICENCES`), with its task, authors, homepage, licence
   URL, an app download URL when available, size and SHA-256. `load` refuses anything else.
@@ -24,12 +28,17 @@ Trained models for Roto Brush and face tracking, each kind behind one swappable 
   use), so official weights load exactly as published.
 - **`tflite`**: reads TensorFlow Lite models (the FlatBuffer laid out by TensorFlow Lite's
   `schema.fbs`) and runs the float operators small vision models use (convolutions, depthwise
-  convolutions, pooling, PReLU, padding, concatenation; float16 weights dequantised at load).
+  convolutions, transposed convolutions, pooling, broadcasting add / multiply, PReLU, padding,
+  concatenation, transpose, sum, softmax, bilinear and nearest resizing; float16 weights
+  dequantised at load).
 - **`mobilesam`**: MobileSAM in plain Rust: the TinyViT-5M image encoder and Segment Anything's
   prompt encoder and two-way-transformer mask decoder.
 - **`mediapipe`**: MediaPipe Face Landmarker: the BlazeFace short-range detector (SSD anchors,
   weighted non-maximum suppression) and Face Mesh V2 (478 points), with the rotated crops
-  MediaPipe's face landmarker graph uses.
+  MediaPipe's face landmarker graph uses. `find_3d` / `follow_3d` also give each point's depth,
+  and `with_thresholds` lowers MediaPipe's three confidences (0.5 by default).
+- **`selfie`**: MediaPipe multiclass selfie segmentation: the region resampled to 256×256 by area
+  averaging (as OpenCV's `INTER_AREA`), the model, a softmax over the six classes.
 
 All of it runs on `nn` kernels (rayon, and ndarray's safe `general_mat_mul`, which picks AVX/FMA
 kernels at run time). No ML framework, no unsafe code.
@@ -44,6 +53,7 @@ kernels at run time). No ML framework, no unsafe code.
 | `sam2.1-hiera-base-plus` | Roto Brush | [SAM 2.1 Base+](https://github.com/facebookresearch/sam2): Hiera-Base+ video object tracker with streaming memory | Meta AI (Nikhila Ravi et al.) | Apache-2.0 | `model.safetensors` of `facebook/sam2.1-hiera-base-plus` (Hugging Face, pinned to a commit); loaded by `effectcraft-sam2` | 323.5 MB |
 | `sam2.1-hiera-large` | Roto Brush | [SAM 2.1 Large](https://github.com/facebookresearch/sam2): Hiera-Large video object tracker with streaming memory | Meta AI (Nikhila Ravi et al.) | Apache-2.0 | `model.safetensors` of `facebook/sam2.1-hiera-large` (Hugging Face, pinned to a commit); loaded by `effectcraft-sam2` | 897.9 MB |
 | `mediapipe-face` | Face tracking | [MediaPipe Face Landmarker](https://developers.google.com/edge/mediapipe/solutions/vision/face_landmarker): BlazeFace detector and Face Mesh V2 | Google LLC | Apache-2.0 ([model card](https://storage.googleapis.com/mediapipe-assets/Model%20Card%20MediaPipe%20Face%20Mesh%20V2.pdf)) | `face_landmarker.task` (float16, version 1) from Google's model storage | 3.8 MB |
+| `mediapipe-selfie-multiclass` | Skin retouching | [MediaPipe Multiclass Selfie Segmentation](https://developers.google.com/edge/mediapipe/solutions/vision/image_segmenter): hair, face and body skin, clothes, accessories | Google LLC | Apache-2.0 ([model card](https://storage.googleapis.com/mediapipe-assets/Model%20Card%20Multiclass%20Segmentation.pdf)) | `selfie_multiclass_256x256.tflite` (float32) from Google's model storage | 16.4 MB |
 
 How they were checked:
 
@@ -56,9 +66,17 @@ How they were checked:
   whole pipeline's 478 points on a test portrait are 0.85 px from MediaPipe's own Python pipeline
   on average (2.2 px at worst). Finding a face takes about 45 ms; following it, about 20 ms a
   frame (32-thread CPU).
+- **MediaPipe Multiclass Selfie Segmentation**: on a synthetic frame the six class probabilities
+  match MediaPipe's own `ImageSegmenter` (mediapipe 1.3.0 for Python, XNNPACK) to about 1e-7 per
+  pixel on average (a test pins the sums and sample pixels). On a real head-and-shoulders crop of a
+  1080×1920 frame the stored bytes equal the reference pipeline's (`cv2.resize` with
+  `INTER_AREA`, then the segmenter) everywhere but a few pixels one step apart. The 3D mesh's depth
+  follows MediaPipe's convention: on that frame the face height (points 10 to 152 in 3D) is within
+  0.6 px of MediaPipe's. Segmenting takes about 80 ms, finding a face about 65 ms and following it
+  about 28 ms (12-thread CPU; `examples/skin_check.rs` measures them).
 
-Tests that need the weights run when `EFFECTCRAFT_MOBILESAM` / `EFFECTCRAFT_FACE_LANDMARKER`
-point at the files, and are skipped otherwise.
+Tests that need the weights run when `EFFECTCRAFT_MOBILESAM` / `EFFECTCRAFT_FACE_LANDMARKER` /
+`EFFECTCRAFT_SELFIE_MULTICLASS` point at the files, and are skipped otherwise.
 
 ## Adding a model
 
@@ -66,6 +84,6 @@ point at the files, and are skipped otherwise.
    weights' own terms: many models with MIT code ship weights trained on research-only data.
 2. Add a `ModelInfo` to `MODELS` (its task and authors; pin the official file's SHA-256 and size),
    and credit it in the root `ATTRIBUTION.md`.
-3. Implement `MaskModel` or `FaceModel` for it and add its loader to `load`.
+3. Implement `MaskModel`, `FaceModel` or `SkinModel` for it and add its loader to `load`.
 4. Test it against a reference implementation; Settings, the `roto.model.*` / `face.model.*`
    commands and the tools pick it up from the registry.

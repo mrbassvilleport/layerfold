@@ -101,6 +101,24 @@ Automation ids include `timeline.layer.<id>.active`, `viewer.active.<id>`,
 timeline registry and from visible snap targets; a visible folder's coverage edges stay Shift-snap targets
 (`Group: <name>`), computed from its layers that are not part of the running gesture.
 
+Skin Retouch's blemishes: `skin.analyze {layer?, effect?, wait?}` runs the clip analysis in five
+steps (`skin.status.progress.step` 1 to 5) and a sixth when there are hand-made spots; a job that only
+follows new ones runs step 6, after step 1 when the project was reopened. Steps 4 and 5 decide, for every followed blemish, whether it is healed in every frame
+that sees it or left alone in every frame; it also follows the marks deep enough to be moles, which
+are kept by default. `skin.spots {layer?, effect?, time?}` lists every spot as
+`{index, kind, mole, action, enabled, uv, tracked, pending, healed, left, place, track}`: `pending` marks a
+hand-made spot healed on its clicked frame only, until it is followed; `mole` marks an
+automatic spot kept by default; `action` is what the choices ask for, `"heal"` or `"keep"` (the
+retouch and its soft blemish filter leave the mark alone), and `enabled` is `action == "heal"`;
+`healed` is whether the analysis heals it where it is enabled; `left` says why it is left alone (`"no_mark"`, `"lost"`, `"edge"`, or
+null); `place` is `{x, y, r, alpha, amount}` in layer pixels at that time, at the mark's exact place
+where it is healed then (`amount` above 0), else at the tracker's place; `track` is the tracker's
+place `{x, y, r, alpha}`. Both are null on a frame where the spot isn't followed. `skin.status`
+counts the enabled spots as `healed` and `leftAlone`, and the kept ones as `kept` (`moles`: the
+followed moles). `skin.spot.set {index, enabled}` makes any spot healed or kept, also one left alone
+(a kept spot stays kept, and a mole healed stays healed, through later analyses). `skin.spot.add {..., keep?}` adds a hand-made spot, kept
+with `keep: true`: healed on the frame at `time` at once, then followed.
+
 ### Waiting for a render
 
 On native desktop builds, `engine.execute` with `renderQueue.render` and `wait: true`

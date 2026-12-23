@@ -68,6 +68,7 @@ pub mod scripts;
 mod settings;
 pub mod shape_stroke;
 pub mod shape_tool;
+mod skin_cmds;
 mod stubs;
 mod styles;
 mod text_anim;
@@ -242,6 +243,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(track::specs());
         v.extend(mask_interp::specs());
         v.extend(warp_cmds::specs());
+        v.extend(skin_cmds::specs());
         v.extend(camera_cmds::specs());
         v.extend(roto_cmds::specs());
         v.extend(paint::specs());

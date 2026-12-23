@@ -1,0 +1,8 @@
+asset:        before-after.webp
+title:        Skin Retouch before and after
+author:       Layerfold contributors
+source:       original work
+license:      MIT OR Apache-2.0
+license-file: LICENSE-MIT
+added:        2026-12-23 by Layerfold contributors (Claude agent, editor/scripts/demo/skin.py)
+notes:        Clip A before and after the effect at its default settings, rendered by Layerfold; the line and the captions are drawn on top. The person does not exist: AI-generated still (MOSS-Image, Apache-2.0 model) animated with LTX-2.5, whose licence claims no rights in its output and asks that it be marked as machine generated.

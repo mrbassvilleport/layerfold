@@ -1,10 +1,12 @@
 //! Running TensorFlow Lite models without TensorFlow: a reader for the `.tflite` FlatBuffer
 //! (fields as numbered in TensorFlow Lite's published `schema.fbs`, Apache-2.0) and an
 //! interpreter for the float operators small vision models use: `CONV_2D`, `DEPTHWISE_CONV_2D`,
-//! `MAX_POOL_2D`, `ADD`, `PAD`, `CONCATENATION`, `RESHAPE`, `RELU`, `RELU6`, `PRELU`, `LOGISTIC`
-//! and `DEQUANTIZE` of float16 weights (folded at load). Weights are re-laid out once at load for
-//! the [`nn`](crate::nn) kernels. Anything else (other operators, quantised tensors, dilation) is a
-//! load error, never a panic: models are pinned by SHA-256, so what loads once always loads.
+//! `TRANSPOSE_CONV`, `MAX_POOL_2D`, `ADD` and `MUL` (with broadcasting), `PAD`, `CONCATENATION`,
+//! `RESHAPE`, `TRANSPOSE`, `SUM`, `SOFTMAX`, `RESIZE_BILINEAR`, `RESIZE_NEAREST_NEIGHBOR`, `RELU`,
+//! `RELU6`, `PRELU`, `LOGISTIC` and `DEQUANTIZE` of float16 weights (folded at load). Weights are
+//! re-laid out once at load for the [`nn`](crate::nn) kernels. Anything else (other operators,
+//! quantised tensors, dilation, `align_corners`) is a load error, never a panic: models are pinned
+//! by SHA-256, so what loads once always loads.
 //!
 //! A model is also refused at load when running it would take more than a fixed budget: memory
 //! (each tensor, all tensors alive at once, one operator's working space, the weights), work
@@ -15,6 +17,7 @@
 
 use crate::nn::{Conv, Depthwise, Linear};
 use crate::pt::half_to_f32;
+use rayon::prelude::*;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -71,6 +74,9 @@ impl<'a> Fb<'a> {
     fn byte(&self, t: Table, id: usize, default: u8) -> Result<u8> {
         self.field(t, id)?.map_or(Ok(default), |p| self.u8(p))
     }
+    fn float(&self, t: Table, id: usize, default: f32) -> Result<f32> {
+        self.field(t, id)?.map_or(Ok(default), |p| Ok(f32::from_bits(self.u32(p)?)))
+    }
     fn table(&self, t: Table, id: usize) -> Result<Option<Table>> {
         self.field(t, id)?.map(|p| self.deref(p).map(Table)).transpose()
     }
@@ -109,12 +115,23 @@ mod op {
     pub const DEQUANTIZE: i32 = 6;
     pub const LOGISTIC: i32 = 14;
     pub const MAX_POOL_2D: i32 = 17;
+    pub const MUL: i32 = 18;
     pub const RELU: i32 = 19;
     pub const RELU6: i32 = 21;
     pub const RESHAPE: i32 = 22;
+    pub const RESIZE_BILINEAR: i32 = 23;
+    pub const SOFTMAX: i32 = 25;
     pub const PAD: i32 = 34;
+    pub const TRANSPOSE: i32 = 39;
     pub const PRELU: i32 = 54;
+    pub const TRANSPOSE_CONV: i32 = 67;
+    pub const SUM: i32 = 74;
+    pub const RESIZE_NEAREST_NEIGHBOR: i32 = 97;
 }
+
+/// The highest rank TRANSPOSE, SUM and broadcasting ADD / MUL accept (TensorFlow Lite's own
+/// kernels stop at 4 to 6).
+const MAX_RANK: usize = 6;
 
 /// The most values a tensor may hold.
 const MAX_TENSOR: usize = 1 << 28;
@@ -173,6 +190,12 @@ impl Act {
             *v = f(*v);
         }
     }
+    /// [`apply`](Self::apply), spread over the threads.
+    fn apply_par(self, x: &mut [f32]) {
+        if self != Act::None {
+            x.par_chunks_mut(1 << 14).for_each(|c| self.apply(c));
+        }
+    }
 }
 
 /// One operator, its weights laid out for the kernels.
@@ -189,7 +212,26 @@ enum Op {
         pad: [usize; 2],
         act: Act,
     },
-    Add(Act),
+    /// `ADD` (`mul == false`) or `MUL`; `bc` is how the operands broadcast to the output
+    /// (`None`: all three have the same shape).
+    Binary {
+        mul: bool,
+        act: Act,
+        bc: Option<Broadcast>,
+    },
+    TransposeConv(TransposeConv),
+    /// The output's dimension `d` is the input's `perm[d]`.
+    Transpose(Vec<usize>),
+    /// Sum over the input dimensions marked `true` (the flat layout is the same with or without
+    /// `keep_dims`).
+    Sum(Vec<bool>),
+    /// Softmax over the last dimension, of the inputs times `beta`.
+    Softmax(f32),
+    /// `RESIZE_BILINEAR` or `RESIZE_NEAREST_NEIGHBOR` of an NHWC tensor (never `align_corners`).
+    Resize {
+        bilinear: bool,
+        half_pixel: bool,
+    },
     /// Constant padding (zeros), per dimension (before, after).
     Pad(Vec<[usize; 2]>),
     Concat {
@@ -200,6 +242,66 @@ enum Op {
     Act(Act),
     Prelu(Vec<f32>),
     Logistic,
+}
+
+/// How two operands broadcast (NumPy rules, shapes aligned at the last dimension) to `out`:
+/// each operand's element stride per output dimension, 0 where it is repeated.
+#[derive(Clone, Debug, PartialEq)]
+struct Broadcast {
+    out: Vec<usize>,
+    a: Vec<usize>,
+    b: Vec<usize>,
+}
+
+/// Row-major strides of `shape`.
+fn strides(shape: &[usize]) -> Vec<usize> {
+    let mut s = vec![1usize; shape.len()];
+    for d in (0..shape.len().saturating_sub(1)).rev() {
+        s[d] = s[d + 1].saturating_mul(shape[d + 1]);
+    }
+    s
+}
+
+impl Broadcast {
+    /// `None` when `a` and `b` do not broadcast to exactly `out`.
+    fn new(a: &[usize], b: &[usize], out: &[usize]) -> Option<Broadcast> {
+        let r = out.len();
+        if r > MAX_RANK || a.len() > r || b.len() > r {
+            return None;
+        }
+        // Each operand padded with leading ones to the output's rank.
+        let pad = |s: &[usize]| -> Vec<usize> { std::iter::repeat_n(1, r - s.len()).chain(s.iter().copied()).collect() };
+        let (pa, pb) = (pad(a), pad(b));
+        for ((&da, &db), &d) in pa.iter().zip(&pb).zip(out) {
+            let want = if da == 1 {
+                db
+            } else if db == 1 || da == db {
+                da
+            } else {
+                return None;
+            };
+            if want != d {
+                return None;
+            }
+        }
+        let rep = |p: &[usize]| -> Vec<usize> { strides(p).into_iter().zip(p).map(|(s, &d)| if d == 1 { 0 } else { s }).collect() };
+        Some(Broadcast { out: out.to_vec(), a: rep(&pa), b: rep(&pb) })
+    }
+}
+
+/// A transposed convolution: every input pixel paints a `k` window of the output, `stride` apart,
+/// the first one `pad` (top, left) before the output's edge.
+#[derive(Clone, Debug)]
+struct TransposeConv {
+    /// `[cin × (ky·kw + kx)·cout + o]`.
+    wt: Vec<f32>,
+    b: Vec<f32>,
+    cin: usize,
+    cout: usize,
+    k: [usize; 2],
+    stride: [usize; 2],
+    pad: [usize; 2],
+    act: Act,
 }
 
 #[derive(Clone, Debug)]
@@ -449,9 +551,137 @@ impl Model {
                     }
                     Op::MaxPool { k, stride: s, pad: [py, px], act: Act::from(opt_byte(5, 0)?)? }
                 }
-                op::ADD => {
+                op::ADD | op::MUL => {
                     runtime.push(input(1)?);
-                    Op::Add(Act::from(opt_byte(0, 0)?)?)
+                    let (a, b) = (in_shape(0)?, in_shape(1)?);
+                    let bc = if a == out_shape && b == out_shape {
+                        None
+                    } else {
+                        Some(
+                            Broadcast::new(&a, &b, &out_shape)
+                                .ok_or_else(|| format!("{}: the operands do not broadcast to the output shape", names[output]))?,
+                        )
+                    };
+                    Op::Binary { mul: code == op::MUL, act: Act::from(opt_byte(0, 0)?)?, bc }
+                }
+                op::TRANSPOSE_CONV => {
+                    // Inputs: the output shape, the weights (OHWI), the image, an optional bias.
+                    runtime = vec![input(2)?];
+                    let (padding, s) = (opt_byte(0, 0)?, stride(1, 2)?);
+                    let act = Act::from(opt_byte(3, 0)?)?;
+                    let declared = ints[input(0)?].clone().ok_or_else(|| format!("{}: the output shape must be constant", names[output]))?;
+                    if declared.iter().map(|&d| usize::try_from(d).ok()).collect::<Option<Vec<_>>>().as_ref() != Some(&out_shape) {
+                        return Err(format!("{}: the output shape disagrees with the declared one", names[output]));
+                    }
+                    let (x, f) = (in_shape(2)?, in_shape(1)?);
+                    let (&[1, h, w, cin], &[fo, kh, kw, fi], &[1, oh, ow, cout]) = (&x[..], &f[..], &out_shape[..]) else {
+                        return Err(format!("{}: unexpected transposed convolution shapes", names[output]));
+                    };
+                    if fo != cout || fi != cin {
+                        return Err(format!("{}: unexpected filter shape", names[output]));
+                    }
+                    if kh > MAX_KERNEL || kw > MAX_KERNEL {
+                        return Err(format!("{}: the convolution kernel is too large", names[output]));
+                    }
+                    // The forward convolution from the output's size gives the input's.
+                    let (ey, py) = window(padding, oh, kh, s[0])?;
+                    let (ex, px) = window(padding, ow, kw, s[1])?;
+                    if (ey, ex) != (h, w) {
+                        return Err(format!("{}: output size disagrees with the padding", names[output]));
+                    }
+                    let wt = weights(1)?;
+                    let b = match ins.get(3).copied().flatten() {
+                        Some(id) => {
+                            spend(cout)?;
+                            floats[id].clone().filter(|b| b.len() == cout).ok_or_else(|| format!("{}: bad bias", names[output]))?
+                        }
+                        None => vec![0.0; cout],
+                    };
+                    // OHWI → [ci × (ky·kw + kx)·cout + o].
+                    let taps = kh * kw * cout;
+                    spend(cin * taps)?;
+                    let mut t = vec![0.0f32; cin * taps];
+                    for (i, row) in t.chunks_mut(taps.max(1)).enumerate() {
+                        for (j, v) in row.iter_mut().enumerate() {
+                            let (tap, o) = (j / cout, j % cout);
+                            *v = *wt.get((o * kh * kw + tap) * cin + i).ok_or("bad filter")?;
+                        }
+                    }
+                    Op::TransposeConv(TransposeConv { wt: t, b, cin, cout, k: [kh, kw], stride: s, pad: [py, px], act })
+                }
+                op::TRANSPOSE => {
+                    let perm = ints[input(1)?].clone().ok_or_else(|| format!("{}: the permutation must be constant", names[output]))?;
+                    let x = in_shape(0)?;
+                    let bad = || format!("{}: bad permutation", names[output]);
+                    if x.len() > MAX_RANK || perm.len() != x.len() {
+                        return Err(bad());
+                    }
+                    if x.contains(&0) {
+                        return Err(format!("{}: a zero-sized dimension", names[output]));
+                    }
+                    let perm = perm.into_iter().map(|p| index(p, x.len()).map_err(|_| bad())).collect::<Result<Vec<_>>>()?;
+                    let mut seen = vec![false; x.len()];
+                    for &p in &perm {
+                        if std::mem::replace(&mut seen[p], true) {
+                            return Err(bad());
+                        }
+                    }
+                    if perm.iter().map(|&p| x[p]).collect::<Vec<_>>() != out_shape {
+                        return Err(format!("{}: the permuted shape disagrees with the output shape", names[output]));
+                    }
+                    Op::Transpose(perm)
+                }
+                op::SUM => {
+                    let axes = ints[input(1)?].clone().ok_or_else(|| format!("{}: the axes must be constant", names[output]))?;
+                    let x = in_shape(0)?;
+                    let r = x.len();
+                    if r > MAX_RANK {
+                        return Err(format!("{}: the rank is too high", names[output]));
+                    }
+                    if x.contains(&0) {
+                        return Err(format!("{}: a zero-sized dimension", names[output]));
+                    }
+                    let mut reduced = vec![false; r];
+                    for a in axes {
+                        let a = if a < 0 { a.saturating_add(r as i32) } else { a };
+                        reduced[index(a, r).map_err(|_| format!("{}: bad axis", names[output]))?] = true;
+                    }
+                    let keep = opt_byte(0, 0)? != 0;
+                    let want: Vec<usize> = x.iter().zip(&reduced).filter(|(_, r)| keep || !**r).map(|(&d, &r)| if r { 1 } else { d }).collect();
+                    if want != out_shape {
+                        return Err(format!("{}: the reduced shape disagrees with the output shape", names[output]));
+                    }
+                    Op::Sum(reduced)
+                }
+                op::SOFTMAX => {
+                    let beta = opts.map_or(Ok(1.0), |t| fb.float(t, 0, 1.0))?;
+                    if !beta.is_finite() {
+                        return Err(format!("{}: bad softmax beta", names[output]));
+                    }
+                    if in_shape(0)? != out_shape {
+                        return Err(format!("{}: softmax changes the shape", names[output]));
+                    }
+                    Op::Softmax(beta)
+                }
+                op::RESIZE_BILINEAR | op::RESIZE_NEAREST_NEIGHBOR => {
+                    let bilinear = code == op::RESIZE_BILINEAR;
+                    let (align, half) = if bilinear { (opt_byte(2, 0)?, opt_byte(3, 0)?) } else { (opt_byte(0, 0)?, opt_byte(1, 0)?) };
+                    if align != 0 {
+                        return Err(format!("{}: align_corners is not supported", names[output]));
+                    }
+                    let size = ints[input(1)?].clone().ok_or_else(|| format!("{}: the size must be constant", names[output]))?;
+                    let x = in_shape(0)?;
+                    let (&[n, h, w, c], &[on, oh, ow, oc]) = (&x[..], &out_shape[..]) else {
+                        return Err(format!("{}: unexpected resize shapes", names[output]));
+                    };
+                    // (zero-sized tensors count as one value in the size check: nothing to resize)
+                    if n != on || c != oc || [n, h, w, c, oh, ow].contains(&0) {
+                        return Err(format!("{}: unexpected resize shapes", names[output]));
+                    }
+                    if size.iter().map(|&d| usize::try_from(d).ok()).collect::<Option<Vec<_>>>() != Some(vec![oh, ow]) {
+                        return Err(format!("{}: the size disagrees with the output shape", names[output]));
+                    }
+                    Op::Resize { bilinear, half_pixel: half != 0 }
                 }
                 op::PAD => {
                     let p = ints[input(1)?].clone().ok_or("PAD: paddings must be constant")?;
@@ -530,6 +760,26 @@ impl Model {
         Ok(model)
     }
 
+    /// [`Self::cost`] of the operators added for the skin segmenter: multiply-adds (or reads),
+    /// working space and widest window side, from the input's size, the input's and the
+    /// output's height and width, and the output's size.
+    fn more_work(op: &Op, input: u64, [h, w, oh, ow]: [u64; 4], out: u64) -> Option<(u64, u64, u64)> {
+        Some(match op {
+            Op::TransposeConv(t) => {
+                let taps = (t.k[0] as u64).checked_mul(t.k[1] as u64)?;
+                // Every input pixel times every tap, kept whole, then gathered per output pixel.
+                let scratch = h.checked_mul(w)?.checked_mul(taps)?.checked_mul(t.cout as u64)?;
+                (scratch.checked_mul(t.cin as u64)?.checked_add(out.checked_mul(taps)?)?, scratch, t.k[0].max(t.k[1]) as u64)
+            }
+            // Each input value is read once.
+            Op::Sum(_) => (input, 0, 0),
+            // One tap table entry (two indices and a weight: six floats' worth) per output row and column.
+            Op::Resize { bilinear, .. } => (if *bilinear { out.checked_mul(4)? } else { 0 }, oh.checked_add(ow)?.checked_mul(6)?, 0),
+            Op::Softmax(_) => (out, 0, 0),
+            _ => (0, 0, 0),
+        })
+    }
+
     /// What one run takes, from the static shapes (`None` if a count overflows).
     fn cost(&self) -> Option<Cost> {
         let size = |i: usize| -> Option<u64> { self.shapes.get(i)?.iter().try_fold(1u64, |a, &d| a.checked_mul(d as u64)) };
@@ -568,7 +818,12 @@ impl Model {
                     c.kernel = c.kernel.max(k[0].max(k[1]) as u64);
                     out.checked_mul(k[0] as u64)?.checked_mul(k[1] as u64)?
                 }
-                _ => 0,
+                op => {
+                    let (macs, more, kernel) = Self::more_work(op, size(x)?, [h, w, oh, ow], out)?;
+                    c.kernel = c.kernel.max(kernel);
+                    scratch = more;
+                    macs
+                }
             };
             c.macs = c.macs.checked_add(macs)?;
             c.values = c.values.checked_add(out)?;
@@ -630,19 +885,15 @@ impl Model {
                 let (h, w) = (xs.get(1).copied().unwrap_or(1), xs.get(2).copied().unwrap_or(1));
                 let (oh, ow) = (ys.get(1).copied().unwrap_or(1), ys.get(2).copied().unwrap_or(1));
                 let y = match &s.op {
-                    Op::Pointwise(l, a) => {
-                        let mut y = l.forward(x, h * w);
-                        a.apply(&mut y);
-                        y
-                    }
+                    Op::Pointwise(l, a) => l.forward_with(x, h * w, |y| a.apply(y)),
                     Op::Conv(c, pad, a) => {
                         let mut y = c.forward_sized(x, h, w, oh, ow, *pad);
-                        a.apply(&mut y);
+                        a.apply_par(&mut y);
                         y
                     }
                     Op::Depthwise(d, pad, a) => {
                         let mut y = d.forward_sized(x, h, w, oh, ow, *pad);
-                        a.apply(&mut y);
+                        a.apply_par(&mut y);
                         y
                     }
                     Op::MaxPool { k, stride, pad, act } => {
@@ -650,15 +901,23 @@ impl Model {
                         act.apply(&mut y);
                         y
                     }
-                    Op::Add(a) => {
-                        let b = get(s.inputs[1])?;
-                        if b.len() != x.len() {
-                            return Err(format!("{}: broadcasting ADD is not supported", self.names[s.output]));
-                        }
-                        let mut y: Vec<f32> = x.iter().zip(b).map(|(p, q)| p + q).collect();
-                        a.apply(&mut y);
+                    Op::Binary { mul, act, bc } => {
+                        let b = get(*s.inputs.get(1).ok_or("missing operand")?)?;
+                        let mut y = match (bc, *mul) {
+                            (None, _) if b.len() != x.len() => return Err(format!("{}: the operands have different sizes", self.names[s.output])),
+                            (None, true) => x.par_iter().zip(b).map(|(p, q)| p * q).collect(),
+                            (None, false) => x.par_iter().zip(b).map(|(p, q)| p + q).collect(),
+                            (Some(bc), true) => broadcast(x, b, bc, |p, q| p * q),
+                            (Some(bc), false) => broadcast(x, b, bc, |p, q| p + q),
+                        };
+                        act.apply_par(&mut y);
                         y
                     }
+                    Op::TransposeConv(t) => transpose_conv(t, x, [h, w], [oh, ow]),
+                    Op::Transpose(perm) => transpose(x, xs, perm),
+                    Op::Sum(reduced) => sum(x, xs, reduced),
+                    Op::Softmax(beta) => softmax(x, *xs.last().unwrap_or(&1), *beta),
+                    Op::Resize { bilinear, half_pixel } => resize(x, xs, [oh, ow], *bilinear, *half_pixel),
                     Op::Pad(p) => pad(x, xs, p)?,
                     Op::Concat { axis, act } => {
                         let parts = s.inputs.iter().map(|&i| Ok((get(i)?, &self.shapes[i]))).collect::<Result<Vec<_>>>()?;
@@ -669,7 +928,7 @@ impl Model {
                     Op::Reshape => x.to_vec(),
                     Op::Act(a) => {
                         let mut y = x.to_vec();
-                        a.apply(&mut y);
+                        a.apply_par(&mut y);
                         y
                     }
                     Op::Prelu(alpha) => {
@@ -774,6 +1033,213 @@ fn concat(parts: &[(&[f32], &Vec<usize>)], axis: usize) -> Result<Vec<f32>> {
         }
     }
     Ok(y)
+}
+
+/// Visit every row of the last dimension of `shape` in row-major order: `f(index of the row's
+/// first element along each dimension but the last)`. A rank-0 shape is one row.
+fn rows(shape: &[usize], mut f: impl FnMut(&[usize])) {
+    let outer = shape.len().saturating_sub(1);
+    let dims = shape.get(..outer).unwrap_or(&[]);
+    // (an empty last dimension too: up to 2^28 empty rows would be walked for nothing)
+    if shape.contains(&0) {
+        return;
+    }
+    let mut idx = vec![0usize; outer];
+    loop {
+        f(&idx);
+        let mut d = outer;
+        loop {
+            if d == 0 {
+                return;
+            }
+            d -= 1;
+            idx[d] += 1;
+            if idx[d] < dims[d] {
+                break;
+            }
+            idx[d] = 0;
+        }
+    }
+}
+
+/// `f(a, b)` with `a` and `b` broadcast to `bc.out`, a row of the last dimension at a time (in
+/// parallel). Along that dimension each operand is either contiguous or one repeated value.
+fn broadcast(a: &[f32], b: &[f32], bc: &Broadcast, f: impl Fn(f32, f32) -> f32 + Sync) -> Vec<f32> {
+    let mut y = vec![0.0f32; bc.out.iter().product()];
+    let r = bc.out.len();
+    let inner = bc.out.last().copied().unwrap_or(1);
+    if inner == 0 {
+        return y;
+    }
+    let (la, lb) = (bc.a.last().copied().unwrap_or(0) != 0, bc.b.last().copied().unwrap_or(0) != 0);
+    let outer = r.saturating_sub(1);
+    y.par_chunks_mut(inner).enumerate().for_each(|(row, dst)| {
+        // The row's index along the outer dimensions, as offsets into each operand.
+        let (mut oa, mut ob, mut rem) = (0usize, 0usize, row);
+        for d in (0..outer).rev() {
+            let n = bc.out[d].max(1);
+            let i = rem % n;
+            rem /= n;
+            oa += i * bc.a[d];
+            ob += i * bc.b[d];
+        }
+        let len = |along: bool| if along { inner } else { 1 };
+        let (Some(p), Some(q)) = (a.get(oa..oa + len(la)), b.get(ob..ob + len(lb))) else { return };
+        match (p, q) {
+            (&[p], &[q]) => dst.fill(f(p, q)),
+            (&[p], q) => dst.iter_mut().zip(q).for_each(|(d, q)| *d = f(p, *q)),
+            (p, &[q]) => dst.iter_mut().zip(p).for_each(|(d, p)| *d = f(*p, q)),
+            (p, q) => dst.iter_mut().zip(p).zip(q).for_each(|((d, p), q)| *d = f(*p, *q)),
+        }
+    });
+    y
+}
+
+/// Transpose: output dimension `d` is input dimension `perm[d]`.
+fn transpose(x: &[f32], shape: &[usize], perm: &[usize]) -> Vec<f32> {
+    let st = strides(shape);
+    let out: Vec<usize> = perm.iter().map(|&p| shape.get(p).copied().unwrap_or(1)).collect();
+    let step: Vec<usize> = perm.iter().map(|&p| st.get(p).copied().unwrap_or(0)).collect();
+    let mut y = Vec::with_capacity(out.iter().product());
+    let (inner, last) = (out.last().copied().unwrap_or(1), step.last().copied().unwrap_or(0));
+    rows(&out, |idx| {
+        let o: usize = idx.iter().zip(&step).map(|(i, s)| i * s).sum();
+        y.extend((0..inner).map(|k| x.get(o + k * last).copied().unwrap_or(0.0)));
+    });
+    y
+}
+
+/// Sum over the dimensions marked in `reduced`.
+fn sum(x: &[f32], shape: &[usize], reduced: &[bool]) -> Vec<f32> {
+    let out: Vec<usize> = shape.iter().zip(reduced).map(|(&d, &r)| if r { 1 } else { d }).collect();
+    // Where each input index lands in the output: reduced dimensions all land on 0.
+    let step: Vec<usize> = strides(&out).into_iter().zip(reduced).map(|(s, &r)| if r { 0 } else { s }).collect();
+    let mut y = vec![0.0f32; out.iter().product()];
+    let inner = shape.last().copied().unwrap_or(1);
+    let last = step.last().copied().unwrap_or(0);
+    let mut row = 0usize;
+    rows(shape, |idx| {
+        let o: usize = idx.iter().zip(&step).map(|(i, s)| i * s).sum();
+        let src = x.get(row * inner..(row + 1) * inner).unwrap_or(&[]);
+        if last == 0 {
+            if let Some(v) = y.get_mut(o) {
+                *v += src.iter().sum::<f32>();
+            }
+        } else if let Some(dst) = y.get_mut(o..o + inner) {
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d += s;
+            }
+        }
+        row += 1;
+    });
+    y
+}
+
+/// Softmax of each run of `n` values, of the inputs times `beta`.
+fn softmax(x: &[f32], n: usize, beta: f32) -> Vec<f32> {
+    let mut y = x.to_vec();
+    for row in y.chunks_mut(n.max(1)) {
+        let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut total = 0.0;
+        for v in row.iter_mut() {
+            *v = ((*v - m) * beta).exp();
+            total += *v;
+        }
+        let inv = 1.0 / total;
+        for v in row.iter_mut() {
+            *v *= inv;
+        }
+    }
+    y
+}
+
+/// Resize an NHWC tensor to `oh×ow`. Output pixel `o` reads input position `o·in/out`, or with
+/// `half_pixel` `(o + ½)·in/out − ½` (bilinear) and `(o + ½)·in/out` (nearest); positions past
+/// the edges read the edge pixels.
+fn resize(x: &[f32], shape: &[usize], [oh, ow]: [usize; 2], bilinear: bool, half_pixel: bool) -> Vec<f32> {
+    let &[n, h, w, c] = shape else { return vec![] };
+    let mut y = vec![0.0f32; n * oh * ow * c];
+    if h == 0 || w == 0 || c == 0 {
+        return y;
+    }
+    // Per output index: the two input indices and the second one's weight.
+    let taps = |out: usize, inp: usize| -> Vec<(usize, usize, f32)> {
+        let scale = inp as f32 / out.max(1) as f32;
+        let last = (inp - 1) as f32;
+        (0..out)
+            .map(|o| {
+                let o = o as f32;
+                if bilinear {
+                    let v = if half_pixel { (o + 0.5) * scale - 0.5 } else { o * scale }.clamp(0.0, last);
+                    let i0 = v.floor() as usize;
+                    (i0, (i0 + 1).min(inp - 1), v - i0 as f32)
+                } else {
+                    let v = if half_pixel { (o + 0.5) * scale } else { o * scale };
+                    ((v.floor().max(0.0) as usize).min(inp - 1), 0, 0.0)
+                }
+            })
+            .collect()
+    };
+    let (ty, tx) = (taps(oh, h), taps(ow, w));
+    let px = |b: usize, iy: usize, ix: usize| x.get(((b * h + iy) * w + ix) * c..((b * h + iy) * w + ix + 1) * c).unwrap_or(&[]);
+    y.par_chunks_mut((ow * c).max(1)).enumerate().for_each(|(r, row)| {
+        let (b, oy) = (r / oh.max(1), r % oh.max(1));
+        let Some(&(y0, y1, fy)) = ty.get(oy) else { return };
+        for (ox, out) in row.chunks_mut(c).enumerate() {
+            let Some(&(x0, x1, fx)) = tx.get(ox) else { continue };
+            if bilinear {
+                let (p00, p01, p10, p11) = (px(b, y0, x0), px(b, y0, x1), px(b, y1, x0), px(b, y1, x1));
+                for (k, o) in out.iter_mut().enumerate() {
+                    let at = |p: &[f32]| p.get(k).copied().unwrap_or(0.0);
+                    let top = at(p00) * (1.0 - fx) + at(p01) * fx;
+                    let bottom = at(p10) * (1.0 - fx) + at(p11) * fx;
+                    *o = top * (1.0 - fy) + bottom * fy;
+                }
+            } else {
+                let p = px(b, y0, x0);
+                if p.len() == out.len() {
+                    out.copy_from_slice(p);
+                }
+            }
+        }
+    });
+    y
+}
+
+/// A transposed convolution of a `h×w×cin` image to `oh×ow×cout`: every input pixel times every
+/// tap in one matrix product, then each output pixel gathers the taps that land on it.
+fn transpose_conv(t: &TransposeConv, x: &[f32], [h, w]: [usize; 2], [oh, ow]: [usize; 2]) -> Vec<f32> {
+    let ([kh, kw], [sh, sw], [py, px], cout) = (t.k, t.stride, t.pad, t.cout);
+    let taps = kh * kw * cout;
+    let mut p = vec![0.0f32; h * w * taps];
+    crate::nn::gemm(x, h * w, t.cin, &t.wt, taps, &mut p);
+    let mut y = vec![0.0f32; oh * ow * cout];
+    if cout == 0 || ow == 0 || sh == 0 || sw == 0 {
+        return y;
+    }
+    // The input index and tap that land on output index `o`: `o + pad = i·stride + k`.
+    let sources = |o: usize, pad: usize, s: usize, k: usize, n: usize| {
+        (0..k).filter_map(move |kk| (o + pad).checked_sub(kk).filter(|v| v % s == 0).map(|v| (v / s, kk)).filter(|(i, _)| *i < n))
+    };
+    y.par_chunks_mut(ow * cout).enumerate().for_each(|(oy, row)| {
+        for (ox, out) in row.chunks_mut(cout).enumerate() {
+            for (o, b) in out.iter_mut().zip(&t.b) {
+                *o = *b;
+            }
+            for (iy, ky) in sources(oy, py, sh, kh, h) {
+                for (ix, kx) in sources(ox, px, sw, kw, w) {
+                    let at = ((iy * w + ix) * kh * kw + ky * kw + kx) * cout;
+                    if let Some(src) = p.get(at..at + cout) {
+                        for (o, v) in out.iter_mut().zip(src) {
+                            *o += v;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    t.act.apply_par(&mut y);
+    y
 }
 
 #[cfg(test)]

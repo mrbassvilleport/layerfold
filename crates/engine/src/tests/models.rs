@@ -121,6 +121,161 @@ fn models_are_listed_chosen_and_verified() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// Skin Retouch's model slot is process-wide: its tests take turns, and each leaves it empty
+/// when it ends, failed or not, so one failure cannot make the next test see its models.
+pub(crate) struct SkinSlot {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for SkinSlot {
+    fn drop(&mut self) {
+        // (runs before the lock is released)
+        crate::effects::skin_retouch::set_models(None, None);
+    }
+}
+
+pub(crate) fn hold_skin_slot() -> SkinSlot {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::effects::skin_retouch::set_models(None, None);
+    SkinSlot { _lock: lock }
+}
+
+/// Settings ▸ Skin Retouch: one model, nothing to select, verified like the others; the page and
+/// `skin.models` say what the effect still needs.
+#[test]
+fn skin_models_are_listed_without_a_choice_and_verified() {
+    let _slot = hold_skin_slot();
+    let (mut s, d) = session("skin-list");
+    std::fs::create_dir_all(&d).unwrap();
+    let list = s.execute_checked("skin.models", json!({})).unwrap();
+    let ids: Vec<&str> = list["models"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["mediapipe-selfie-multiclass"], "no classic engine to list");
+    let m = &list["models"][0];
+    assert_eq!((m["licence"].as_str(), m["installed"].as_bool()), (Some("Apache-2.0"), Some(false)));
+    assert!(m["url"].as_str().unwrap().starts_with("https://") && !m["authors"].as_str().unwrap().is_empty());
+    assert_eq!(list["faceLandmarker"]["id"], "mediapipe-face");
+    assert_eq!(list["faceLandmarker"]["installed"], false);
+    assert_eq!(list["ready"], false);
+    assert_eq!(list["notice"], crate::models::SKIN_NEEDS_MODELS);
+    assert!(s.execute_checked("skin.model.select", json!({"id": "mediapipe-selfie-multiclass"})).is_err(), "nothing to select");
+    let bogus = d.join("bogus.bin");
+    std::fs::write(&bogus, b"not the weights").unwrap();
+    let e = s.execute_checked("skin.model.install", json!({"path": bogus.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("SHA-256"), "{e}");
+    for id in ["mediapipe-face", "mobilesam", "classical"] {
+        assert!(s.execute_checked("skin.model.download", json!({"id": id})).is_err(), "{id} is not a skin model");
+    }
+    assert!(crate::prefs::pages().iter().any(|p| p.id == "skin"));
+    assert_eq!(crate::prefs::page_id("Skin Retouch"), Some("skin"));
+    assert_eq!(s.prefs.face.model, "classical", "face tracking's choice is untouched");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Skin Retouch loads only when both files are installed, and a removal empties its slot and
+/// forgets a failed load. The files here have the published sizes but not the content: they count
+/// as installed and fail verification when loaded.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn skin_retouch_loads_only_with_both_files() {
+    use effectcraft_segment::{FACE_LANDMARKER, SELFIE_MULTICLASS};
+    let _slot = hold_skin_slot();
+    let (mut s, d) = session("skin-pair");
+    let dir = s.models_dir().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = |m: &effectcraft_segment::ModelInfo| std::fs::File::create(dir.join(m.file_name)).unwrap().set_len(m.size).unwrap();
+    let slot_empty = || {
+        let (face, skin) = crate::effects::skin_retouch::models();
+        face.is_none() && skin.is_none()
+    };
+    fake(&SELFIE_MULTICLASS);
+    s.apply_models();
+    let st = s.models.status(Task::Skin);
+    assert!(st.busy.is_none() && st.load_error.is_none(), "no load without the Face Landmarker");
+    assert!(slot_empty());
+    assert_eq!(s.skin_retouch_notice(), Some(crate::models::SKIN_NEEDS_MODELS));
+    fake(&FACE_LANDMARKER);
+    s.apply_models();
+    let t0 = std::time::Instant::now();
+    while s.models.status(Task::Skin).busy.is_some() && t0.elapsed().as_secs() < 30 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let st = s.models.status(Task::Skin);
+    assert!(st.load_error.as_deref().is_some_and(|e| e.contains("does not match")), "{st:?}");
+    assert!(slot_empty(), "a failed load leaves the effect a pass-through");
+    assert!(s.skin_retouch_notice().unwrap().contains("failed to load"));
+    s.poll_models();
+    assert!(s.models.status(Task::Skin).busy.is_none(), "a failed load is not retried on every poll");
+    // Face tracking stays on its own engine: the Face Landmarker file does not select it.
+    assert_eq!(s.chosen_model(Task::Face), "classical");
+    assert!(s.models.face().is_none());
+    assert_eq!(s.execute_checked("face.model.remove", json!({"id": "mediapipe-face"})).unwrap()["removed"], true);
+    let st = s.models.status(Task::Skin);
+    assert!(st.load_error.is_none() && st.error.is_none(), "removing a file forgets the failed load");
+    assert_eq!(s.skin_retouch_notice(), Some(crate::models::SKIN_NEEDS_MODELS));
+    assert_eq!(s.execute_checked("skin.model.remove", json!({"id": "mediapipe-selfie-multiclass"})).unwrap()["removed"], true);
+    assert!(!dir.join(SELFIE_MULTICLASS.file_name).exists());
+    assert!(slot_empty());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// With the real files (EFFECTCRAFT_SELFIE_MULTICLASS=path/to/selfie_multiclass_256x256.tflite,
+/// EFFECTCRAFT_FACE_LANDMARKER=path/to/face_landmarker.task): the slot is filled once both are
+/// installed, with the 0.3 thresholds and without touching face tracking; emptied when either is
+/// removed; and a load that read files since removed does not fill it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn skin_retouch_gets_both_models_or_neither() {
+    let (Ok(selfie), Ok(face)) = (std::env::var("EFFECTCRAFT_SELFIE_MULTICLASS"), std::env::var("EFFECTCRAFT_FACE_LANDMARKER")) else { return };
+    let _slot = hold_skin_slot();
+    let (mut s, d) = session("skin-real");
+    let filled = || {
+        let (f, k) = crate::effects::skin_retouch::models();
+        match (f, k) {
+            (Some(f), Some(_)) => Some(f.thresholds()),
+            (None, None) => None,
+            _ => panic!("the slot holds one model without the other"),
+        }
+    };
+    let r = s.execute_checked("skin.model.install", json!({"path": selfie, "wait": true})).unwrap();
+    assert_eq!(r["id"], "mediapipe-selfie-multiclass");
+    let notice = std::fs::read_to_string(s.models_dir().unwrap().join("selfie_multiclass_256x256.tflite.NOTICE.txt")).unwrap();
+    assert!(notice.contains("Google LLC") && notice.contains("Apache-2.0"), "{notice}");
+    assert_eq!(filled(), None, "the skin model alone does not fill the slot");
+    s.execute_checked("face.model.install", json!({"path": face, "wait": true})).unwrap();
+    assert_eq!(filled(), Some(crate::models::SKIN_FACE_THRESHOLDS));
+    assert_eq!(s.execute_checked("skin.models", json!({})).unwrap()["ready"], true);
+    assert!(s.skin_retouch_notice().is_none());
+    assert_eq!(s.chosen_model(Task::Face), "classical", "face tracking keeps its engine");
+    assert!(s.models.face().is_none());
+    // The slot left empty with nothing loading and no error (what a load that went stale leaves in
+    // a session without a UI polling it) is filled again before a render that needs it.
+    s.models.set_active(Task::Skin, None);
+    assert_eq!(s.ensure_skin_models(true), Ok(()));
+    assert_eq!(filled(), None, "a project without Skin Retouch loads nothing");
+    s.execute_checked("comp.new", json!({"width": 64, "height": 64, "frameRate": 30, "duration": 1})).unwrap();
+    s.execute_checked("layer.newSolid", json!({"color": "#c09080", "width": 64, "height": 64})).unwrap();
+    s.execute_checked("effect.apply", json!({"layers": ["#1"], "effect": crate::effects::skin_retouch::ID})).unwrap();
+    let cid = s.state.active_comp.unwrap();
+    assert_eq!(filled(), None);
+    s.render_rgba8(cid, effectcraft_time::Tick::ZERO, 32).unwrap();
+    assert_eq!(filled(), Some(crate::models::SKIN_FACE_THRESHOLDS), "the render loaded the pair first");
+    // A load that started before a removal is stale.
+    let (landmarker, segmenter) = crate::effects::skin_retouch::models();
+    let (landmarker, segmenter) = (landmarker.unwrap(), segmenter.unwrap());
+    let started = s.models.status(Task::Skin).generation;
+    s.execute_checked("face.model.remove", json!({"id": "mediapipe-face"})).unwrap();
+    assert_eq!(filled(), None, "removing the Face Landmarker empties the slot");
+    assert!(!s.models.set_skin_if_current(landmarker.clone(), segmenter.clone(), started), "the stale load is dropped");
+    assert_eq!(filled(), None);
+    s.execute_checked("face.model.install", json!({"path": face, "wait": true})).unwrap();
+    assert!(filled().is_some());
+    s.execute_checked("skin.model.remove", json!({"id": "mediapipe-selfie-multiclass"})).unwrap();
+    assert_eq!(filled(), None, "removing the skin model empties the slot");
+    assert_eq!(s.skin_retouch_notice(), Some(crate::models::SKIN_NEEDS_MODELS));
+    let _ = std::fs::remove_dir_all(d);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn verify_installed_sam2_sizes(s: &mut Session) {
     // The SAM 2.1 sizes, each from its own file (EFFECTCRAFT_SAM2, _SAM2_SMALL, _SAM2_BASE_PLUS, _SAM2_LARGE =

@@ -61,6 +61,31 @@ impl Linear {
         gemm(x, rows, self.inp, &self.wt, self.out, &mut y);
         y
     }
+
+    /// [`forward`](Self::forward) with `post` applied to each block of output rows, the bias, the
+    /// product and `post` of a block all done by one thread (the same blocks as [`gemm`], so the
+    /// same values).
+    pub fn forward_with(&self, x: &[f32], rows: usize, post: impl Fn(&mut [f32]) + Sync) -> Vec<f32> {
+        let (inp, out) = (self.inp, self.out);
+        let mut y = vec![0.0f32; rows * out];
+        if out == 0 || x.len() < rows * inp || self.wt.len() < inp * out {
+            return self.forward(x, rows);
+        }
+        let Ok(bv) = ArrayView2::from_shape((inp, out), &self.wt[..inp * out]) else { return y };
+        y.par_chunks_mut(ROW_BLOCK * out).enumerate().for_each(|(i, oc)| {
+            for r in oc.chunks_mut(out) {
+                for (d, b) in r.iter_mut().zip(&self.b) {
+                    *d = *b;
+                }
+            }
+            let (r0, n) = (i * ROW_BLOCK, oc.len() / out);
+            if let (Ok(av), Ok(mut cv)) = (ArrayView2::from_shape((n, inp), &x[r0 * inp..(r0 + n) * inp]), ArrayViewMut2::from_shape((n, out), &mut *oc)) {
+                general_mat_mul(1.0, &av, &bv, 1.0, &mut cv);
+            }
+            post(oc);
+        });
+        y
+    }
 }
 
 /// A `ks×ks` convolution (any stride and padding, one group) on `h×w×inp` → `oh×ow×out`, as a

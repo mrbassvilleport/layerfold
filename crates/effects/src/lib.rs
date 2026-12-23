@@ -60,6 +60,7 @@ pub mod roto;
 mod sim;
 mod sim2;
 mod sim3;
+pub mod skin_retouch;
 mod stylize2;
 mod stylize3;
 mod textfx;
@@ -760,6 +761,7 @@ pub fn registry() -> &'static [EffectSpec] {
         v.extend(face_track::specs());
         v.extend(roto::specs());
         v.extend(object_matte::specs());
+        v.extend(skin_retouch::specs());
         v.sort_by(|a, b| a.category.cmp(b.category).then(a.name.cmp(b.name)));
         for s in v.iter_mut() {
             if GPU_EFFECTS.contains(&s.id) {
@@ -1465,6 +1467,8 @@ pub const GPU_EFFECTS: &[&str] = &[
     "ec.generate.audiowaveform",
     "ec.obsolete.basictext",
     "ec.obsolete.pathtext",
+    // effectcraft-gpu fx_skin (the smoothing; the analysis stays on the CPU)
+    "ec.blur.skinretouch",
 ];
 
 /// Effects that can read [`EffectHost::comp_scene`] (the comp camera or the first comp light):
@@ -1528,6 +1532,8 @@ pub const TIME_DEPENDENT: &[&str] = &[
     // Each frame has its own segmentation.
     roto::ID,
     object_matte::ID,
+    // Each frame heals the blemishes its analysis placed there.
+    skin_retouch::ID,
 ];
 
 /// See [`TIME_DEPENDENT`].

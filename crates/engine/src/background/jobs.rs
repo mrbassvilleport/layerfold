@@ -85,7 +85,7 @@ pub struct JobRecord {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobInfo {
-    /// `render`, `track`, `maskTrack`, `warp`, `camera`, `roto`, or `task:<n>`.
+    /// `render`, `track`, `maskTrack`, `warp`, `skin`, `camera`, `roto`, or `task:<n>`.
     pub id: String,
     pub kind: String,
     pub label: String,
@@ -256,6 +256,11 @@ impl Session {
         {
             out.push(info("warp", "warp", "Warp Stabilizer analysis".into(), p.done, p.total, true, format!("step {}", p.step)));
         }
+        if let Some(p) = self.skin_progress()
+            && !p.finished
+        {
+            out.push(info("skin", "skin", "Skin Retouch analysis".into(), p.done, p.total, true, format!("step {}", p.step)));
+        }
         if let Some(p) = self.camera_progress()
             && !p.finished
         {
@@ -287,6 +292,7 @@ impl Session {
             "maskTrack" => self.stop_mask_track(),
             "warp" => self.stop_warp(),
             "camera" => self.stop_camera(),
+            "skin" => self.cancel_skin(),
             "roto" => self.stop_roto(),
             "warpPlan" => self.cancel_offloaded(crate::offload::JobKind::WarpPlan),
             "contentFill" => self.cancel_offloaded(crate::offload::JobKind::ContentFill),

@@ -12,8 +12,11 @@
 //!   and loaded by [`load`].
 //! - [`pt`]: a PyTorch checkpoint reader; [`tflite`]: a TensorFlow Lite reader and interpreter;
 //!   so official weights load as published.
-//! - [`mobilesam`]: MobileSAM (Apache-2.0) and [`mediapipe`]: MediaPipe Face Landmarker
-//!   (Apache-2.0), in plain Rust ([`nn`] kernels on rayon).
+//! - [`selfie::SkinModel`]: what skin retouching asks of a model: per-pixel hair, skin, clothes and
+//!   accessory confidences of a head-and-shoulders crop.
+//! - [`mobilesam`]: MobileSAM (Apache-2.0), [`mediapipe`]: MediaPipe Face Landmarker and
+//!   [`selfie`]: MediaPipe multiclass selfie segmentation (Apache-2.0), in plain Rust ([`nn`]
+//!   kernels on rayon).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
@@ -22,6 +25,7 @@ pub mod mediapipe;
 pub mod mobilesam;
 pub mod nn;
 pub mod pt;
+pub mod selfie;
 pub mod tflite;
 
 use std::sync::Arc;
@@ -125,6 +129,8 @@ pub enum Task {
     Mask,
     /// Face tracking ([`face::FaceModel`]).
     Face,
+    /// Skin retouching: hair / skin / clothes segmentation ([`selfie::SkinModel`]).
+    Skin,
 }
 
 /// A model in the registry: what it is, who made it, its licence and where its weights come from.
@@ -256,8 +262,24 @@ pub const FACE_LANDMARKER: ModelInfo = ModelInfo {
     sha256: "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
 };
 
+pub const SELFIE_MULTICLASS: ModelInfo = ModelInfo {
+    id: "mediapipe-selfie-multiclass",
+    task: Task::Skin,
+    name: "MediaPipe Multiclass Selfie Segmentation",
+    description: "Google's 256×256 selfie segmenter: hair, face skin, body skin, clothes and accessories for every pixel of a head-and-shoulders crop. Keeps skin retouching off hair, brows and clothes.",
+    authors: "Google LLC (MediaPipe)",
+    licence: "Apache-2.0",
+    licence_url: "https://storage.googleapis.com/mediapipe-assets/Model%20Card%20Multiclass%20Segmentation.pdf",
+    homepage: "https://developers.google.com/edge/mediapipe/solutions/vision/image_segmenter",
+    url: "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite",
+    source: "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite",
+    file_name: "selfie_multiclass_256x256.tflite",
+    size: 16_371_837,
+    sha256: "c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0",
+};
+
 /// The trained models, besides the built-in classical engines.
-pub const MODELS: &[ModelInfo] = &[MOBILE_SAM, SAM2_TINY, SAM2_SMALL, SAM2_BASE_PLUS, SAM2_LARGE, FACE_LANDMARKER];
+pub const MODELS: &[ModelInfo] = &[MOBILE_SAM, SAM2_TINY, SAM2_SMALL, SAM2_BASE_PLUS, SAM2_LARGE, FACE_LANDMARKER, SELFIE_MULTICLASS];
 
 /// The id of the built-in classical engines (graph cut segmenter, shape-model face tracker): no
 /// weights, always available.
@@ -277,6 +299,7 @@ pub fn models(task: Task) -> impl Iterator<Item = &'static ModelInfo> {
 pub enum Loaded {
     Mask(Arc<dyn MaskModel>),
     Face(Arc<dyn face::FaceModel>),
+    Skin(Arc<dyn selfie::SkinModel>),
 }
 
 /// Check a weights file against the registry and build the model.
@@ -295,6 +318,7 @@ pub fn load(id: &str, bytes: &[u8]) -> Result<Loaded> {
             Ok(Loaded::Mask(Arc::new(Sam { net: mobilesam::MobileSam::from_weights(&w)? })))
         }
         Some(Loader::MediaPipe) => Ok(Loaded::Face(Arc::new(mediapipe::FaceLandmarker::from_task(bytes)?))),
+        Some(Loader::Selfie) => Ok(Loaded::Skin(Arc::new(selfie::SelfieSegmenter::from_tflite(bytes)?))),
         Some(Loader::Desktop) => Err(format!("{} is loaded by the desktop application (effectcraft-sam2)", info.name)),
         None => Err(format!("no loader for `{id}`")),
     }
@@ -305,6 +329,7 @@ pub fn load(id: &str, bytes: &[u8]) -> Result<Loaded> {
 enum Loader {
     MobileSam,
     MediaPipe,
+    Selfie,
     /// Built outside this crate, by the desktop application (every SAM 2.1 size).
     Desktop,
 }
@@ -315,6 +340,7 @@ fn loader(id: &str) -> Option<Loader> {
     match id {
         "mobilesam" => Some(Loader::MobileSam),
         "mediapipe-face" => Some(Loader::MediaPipe),
+        "mediapipe-selfie-multiclass" => Some(Loader::Selfie),
         id if id.starts_with("sam2.1-hiera-") => Some(Loader::Desktop),
         _ => None,
     }
@@ -443,7 +469,9 @@ mod tests {
             assert!(notice(&model).contains(model.sha256));
         }
         assert_eq!(models(Task::Face).map(|m| m.id).collect::<Vec<_>>(), ["mediapipe-face"]);
+        assert_eq!(models(Task::Skin).map(|m| m.id).collect::<Vec<_>>(), ["mediapipe-selfie-multiclass"]);
         assert!(load("mediapipe-face", b"nope").err().is_some_and(|e| e.contains("does not match")));
+        assert!(load("mediapipe-selfie-multiclass", b"nope").err().is_some_and(|e| e.contains("does not match")));
         // A file that isn't the published one is refused before anything is parsed.
         assert!(load("mobilesam", b"not the weights").err().is_some_and(|e| e.contains("does not match")));
         assert!(load("nope", b"").is_err());

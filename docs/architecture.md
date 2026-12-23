@@ -586,6 +586,51 @@ positions, rendered as a per-pixel mesh lookup; Synthesize Edges fills the
 borders from neighbouring frames read with `EffectHost::self_at`. The effect lives in the
 effects crate, hence the `effects → track` edge.
 
+**Skin Retouch's clip analysis** (`effects::skin_retouch::spots`, `engine::skin_spots`):
+`skin.analyze` renders the layer's input to the effect for every frame, as Warp Stabilizer's job
+does, finds the clip's blemishes on the unwrapped face surface and follows the ones healed by
+default and the moles kept by default (dark marks the soft blemish filter's own mole rule measures
+deep on the mean face texture) through every frame, then fits every followed spot (`spots::Fitter`, two more passes
+over the frames: the mark's exact place in every frame, one shape, and healed in every frame or
+left alone in all), and stores `HealTracks` (their places and fits, compactly
+encoded) in the effect's hidden Spots parameter with a key of its input, the models and the
+algorithm's version. `Session::edit` clears and queues analyses whose key no longer matches, and
+`Session::poll_skin` starts queued ones in the app and notices other models being loaded. Frames
+are indexed by comp frame and looked up by layer time, so start time, In point and Stretch keep
+them aligned. Places are stored in layer pixels (each analysed buffer's offset taken away), so an
+effect above that grows the layer does not shift them. Clips are limited to what the per-frame
+records hold within their budget (`spots::MAX_CLIP_FRAMES`, about 63,000 frames). Spots chosen
+by hand (`skin.spot.add`, `.set`, `.remove`, listed by `skin.spots`) are the user's choices,
+`spots::SpotChoices` in two more hidden parameters that no analysis clears: hand-made spots as
+the clicked frame and pixel with its place on the face surface (`UvMap::uv_at`), followed from there by
+`spots::HandFitter` in a pass of their own (by the picture and the mesh, never left alone for a mark
+that is hard to find), healed or kept, and automatic spots the user keeps, or heals
+although the analysis keeps them as moles, by their place on the face surface, applied at render
+time. At render time (`skin_retouch::frame_healing`) the healed spots become patches and the kept
+ones discs on their tracks that the soft blemish filter (`spots::plan_soften`, run on every frame
+with a face, no analysis needed) leaves alone. The session keeps pass 1's result of the last finished
+analysis (`skin_spots::KeptClip`) while its frames are unchanged, so following a new spot runs
+only that pass and leaves the stored analysis as it is; clicks during a job queue a follow-up (never for spots a finished job was
+given and left unfollowed, so it cannot repeat). An analysis is what the frames give, not an
+edit: a job's result is written into the current project outside the undo history
+(`Session::amend_skin`, as a comp's Resolution is), only when it is of the frames as they are now
+and gives the instance more than it has, and no job is stopped or joined to a step because of an
+undo (only one whose effect is gone is cancelled). A state shown by undo, redo or a history jump takes over the analysis of the state left
+when that is of the same frames and gives more, and is queued for what it still lacks
+(`Session::settle_skin`; an atomic `batch` that rolls back calls it too, and folds its steps from
+the project as it was before its first recorded step, since an analysis may be written before
+it). "More" is by spot (every hand-made spot the stored analysis follows, and one more), and what
+is stored holds tracks only for the hand-made spots the instance lists. An instance whose job the
+user cancelled or that failed is left alone while its frames and models are those, until work on
+it is asked for, and one on a layer no job can start on is not queued at all; a finished job waits to be written while the app has a
+dialog open (`SkinAnalysis::hold`, set by `ui-egui`'s frame loop); a result that ends on
+a layer in a locked group is dropped and the instance queued for the unlock. `Session::poll_skin`
+queues the same for any project it has not seen yet, so nothing that replaces the project (a
+dialog's Cancel back to its checkpoint) needs a hook of its own. In the app, the effect's Edit Spots
+button arms a Composition viewer mode (`ui-egui` `panels::skin_spots_tool`,
+an `FxPick` like the Cryptomatte eyedropper's) that draws `skin.spots` at the current time
+through the viewer's effect-space matrix and turns clicks into those commands.
+
 **Essential Graphics** (`project::essential`, `engine::commands::essential`): a comp's
 `essential` field lists its exposed controls (properties, Media Replacement, groups, comments).
 Every precomp layer of such a comp gets an Essential Properties group (`GroupKind::Essential`,

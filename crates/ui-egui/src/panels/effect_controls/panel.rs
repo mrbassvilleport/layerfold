@@ -1,5 +1,5 @@
 use super::common::{Actions, PARAM_NAME_X, ROW, effect_active, prune_lock, shown_layer, shown_layer_id};
-use super::editors::{curves_editor, editor_height, histogram_only, levels_editor, object_matte_editor, roto_editor, warp_editor};
+use super::editors::{curves_editor, editor_height, histogram_only, levels_editor, object_matte_editor, roto_editor, skin_editor, warp_editor};
 use super::rows::{FxScope, group_rows, toggle_closed};
 use super::{Align2, Color32, EffectcraftApp, EvalCtx, GroupKind, Icon, Layer, PropGroup, Rect, Sense, Stroke, Tokens, json, pos2, vec2, widgets};
 use crate::dock::{PanelKind, WorkspaceExt as _};
@@ -135,6 +135,7 @@ fn effect_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &EditorCx, g: 
     match effect.as_str() {
         "ec.color.curves" => curves_editor(app, ui, cx.bp, cx.layer, g, cx.ectx, er, actions),
         effectcraft_engine::effects::warp_stab::ID => warp_editor(app, ui, cx.bp, cx.layer, g, er, actions),
+        effectcraft_engine::effects::skin_retouch::ID => skin_editor(app, ui, cx.bp, cx.layer, g, er, actions),
         effectcraft_engine::effects::camera_tracker::ID => crate::panels::camera_tracker_ui::editor(app, ui, cx.bp, cx.layer, g, er, actions),
         effectcraft_engine::effects::roto::ID => roto_editor(app, ui, cx.bp, cx.layer, g, er, actions),
         effectcraft_engine::effects::object_matte::ID => object_matte_editor(app, ui, cx.bp, cx.layer, g, er, actions),
@@ -195,10 +196,14 @@ fn drop_payload(ui: &egui::Ui, rect: Rect, p: &egui::Painter, t: &Tokens, layer_
     }
 }
 
-/// A plug-in effect whose last render failed (an effect helper that stopped, ...): a warning sign
-/// at `at`, after the effect's name, with the message on hover. The frame shows the input as is.
+/// A plug-in effect whose last render failed (an effect helper that stopped, ...), or Skin Retouch
+/// without its trained models: a warning sign at `at`, after the effect's name, with the message
+/// on hover. The frame shows the input as is.
 fn render_error_mark(app: &mut EffectcraftApp, ui: &mut egui::Ui, bp: &egui::Painter, effect: &str, g: &PropGroup, at: egui::Pos2) {
-    let Some(err) = effectcraft_engine::effects::plugin::plugin_error(effect) else { return };
+    let skin = || {
+        (effect == effectcraft_engine::effects::skin_retouch::ID).then(|| app.session.skin_retouch_notice()).flatten().map(|n| crate::i18n::tr(n).to_string())
+    };
+    let Some(err) = effectcraft_engine::effects::plugin::plugin_error(effect).or_else(skin) else { return };
     let wr = bp.text(at, Align2::LEFT_CENTER, "⚠", Tokens::semibold(12.0), app.tokens.warning);
     let resp = ui.interact(wr.expand(2.0), egui::Id::unique(("ec-fx-error", g.uid)), Sense::hover());
     app.auto.add(&format!("effectControls.effect.{}.error", g.uid), wr, &err);

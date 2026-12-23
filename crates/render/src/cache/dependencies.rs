@@ -35,6 +35,10 @@ impl Dependencies<'_> {
                 self.group(ctx, layer, g, 0)?;
                 // A LUT file edited on disk changes the pixels without an edit (#3493).
                 crate::reads::lut_files(ctx, layer, g).hash(self.h);
+                // Skin Retouch passes its input through until its trained models are installed.
+                if matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect } if effect == effectcraft_effects::skin_retouch::ID) {
+                    effectcraft_effects::skin_retouch::frames_key().hash(self.h);
+                }
             }
         }
         self.other_times = previous;

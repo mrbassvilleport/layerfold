@@ -319,6 +319,7 @@ pub fn page_id(name: &str) -> Option<&'static str> {
         "scripting" | "scriptingexpressions" => "scripting",
         "roto" | "rotobrush" | "models" => "roto",
         "face" | "facetracking" => "face",
+        "skin" | "skinretouch" => "skin",
         "library" | "pluginlibrary" | "plugins" | "plugin" => "library",
         _ => return None,
     };

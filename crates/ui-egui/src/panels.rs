@@ -53,6 +53,7 @@ pub mod script_console;
 pub mod scriptui_view;
 pub mod settings;
 pub mod shortcut_editor;
+pub mod skin_spots_tool;
 pub mod templates;
 pub mod text_panels;
 pub mod text_range_handles;

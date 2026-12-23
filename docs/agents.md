@@ -468,6 +468,146 @@ effectcraft-cli run clip.ecproj face.model.download '{"id":"mediapipe-face","wai
   track.mask '{"layer":"#1","mask":1,"method":"faceDetailed","direction":"forward","wait":true}' --save
 ```
 
+The Skin Retouch effect (`ec.blur.skinretouch`) needs two trained models: MediaPipe Multiclass
+Selfie Segmentation (`skin.models`, `skin.model.download {id}`, `skin.model.install {path, id?,
+wait?}`, `skin.model.remove {id}`) and the Face Landmarker file (`face.model.download` /
+`face.model.install`; it need not be selected for face tracking). There is nothing to select: with
+both files installed the effect loads them in the background (`wait: true` loads before
+returning) and uses them; with either missing it passes the image through. `skin.models` reports
+`faceLandmarker {id, name, installed}`, `ready`, `notice` (why the effect does nothing) and
+`loadError`. `render.frame` and `renderQueue.render` wait for a load still under way (or start
+one) before rendering a project that uses the effect, so a render right after start-up or after
+an install is retouched; frames cached while the models were missing are not reused.
+
+```sh
+effectcraft-cli run clip.ecproj face.model.install '{"path":"face_landmarker.task"}' \
+  skin.model.install '{"path":"selfie_multiclass_256x256.tflite","wait":true}' \
+  effect.apply '{"effect":"ec.blur.skinretouch","layers":["#1"]}' --save
+```
+
+Its Blemishes slider sets how strongly blemishes go, in two ways. A soft blemish filter needs no
+analysis: on every frame with a face it lightens each small round dark mark and flattens each small
+round red one by an amount that follows the frame continuously (no mark switches on and off between
+frames), leaving creases, hair, shadow edges, broad blush, the eyes and the nostrils (zones around
+the face mesh's eyes and nose base) and marks as deep as a mole alone. The marks an analysis of the
+clip finds are also patched, each in every frame or in none, and the marks kept (moles the analysis
+found, marks the user keeps) are left alone by the filter too, on their tracked place in every
+frame. `skin.analyze {layer?, effect?: uid|name|index, wait?}` renders the layer's input to the effect
+(its source, masks and the effects above it, at full size) for every frame between the layer's In
+and Out points in the background, in five steps: "Looking at the faces (step 1 of 5)" (the
+networks look at every frame), "Finding blemishes (step 2 of 5)..." (10 to 20 seconds on a long
+clip, with no frame progress), "Following blemishes (step 3 of 5)" (every frame again, only
+when a blemish is to be healed) and "Checking blemishes (step 4 of 5)" and "(step 5 of 5)" (every
+frame twice more, only when a followed blemish has a frame to look for its mark in). The checking
+finds each mark's exact place in every frame and decides once for the clip whether it is healed in
+every frame that shows it or left alone in all of them. `skin.status {layer?, effect?}` reports `running`, `progress`
+(`step`, `done`, `total`, `elapsed`, `fps`), `banner`, `notice` (why no analysis can run: the
+models), and for the instance `analyzed`, `pending`, `spots` (blemishes followed), `moles` (the
+followed spots kept by default because they look like moles), `spotIndices`,
+`frames`, `size`, `placedFrames`, and at the current time `frame` and `here` (the tracker's places of
+the followed blemishes there; `skin.spots` says which are healed and where exactly). `skin.cancel` stops it without writing anything (`jobs.cancel {job: "skin"}` too): its
+`progress.cancelled` is set at once, but `running` stays true until the worker has noticed and
+stopped (usually within about a second; on a slow machine or a long clip it can take longer), and until then
+`skin.analyze` for another instance answers that an analysis is already running.
+Asking again for the instance being analysed returns its job (with `wait`, once it has ended);
+another instance waits for it to end. The analysis is stored in the effect's hidden Spots parameter
+(saved with the project, which it marks modified). It is no undo step: the history holds the
+user's edits only, and `edit.undo` never takes an analysis back. Like a Warp Stabilizer's, it is cleared and queued again by
+edits to what it was made from (the layer's source, timing, masks, the effects above it, a
+precomp's contents) and by other models being loaded, not by Strength or Blemishes. A new
+instance is queued too: the app analyses queued instances by itself once the models are loaded
+(headless: run `skin.analyze`). Without the models `skin.analyze` fails with the notice and the
+instance stays queued. Adjustment layers, layers that play backwards and layers over about 63,000
+frames are refused. Renders do not wait for an analysis: until it is stored, the effect only
+smooths.
+
+```sh
+effectcraft-cli exec skin.analyze '{"layer":"#1","wait":true}' clip.ecproj --save --json
+effectcraft-cli exec skin.status '{"layer":"#1"}' clip.ecproj --json
+```
+
+The analysis keeps moles by itself: a deep dark mark, measured once on the clip's mean face
+texture with the filter's own depth rule, is followed (at most 12, the deepest) and kept by
+default, so a blurred frame or a turned head cannot let it fade. It is fitted like the others, so `skin.spot.set
+{index, enabled: true}` heals it without a new analysis.
+
+Single blemishes can be chosen by hand. `skin.spot.add {layer?, effect?, time?, x, y, radius?,
+keep?, wait?}` takes a point in layer pixels on the frame at comp time `time` (default: the current time):
+the networks look at that frame as the effect sees it, and the point becomes a place on the face
+surface (fails when the models are missing, no face mesh is found on that frame, or the point is
+not on the face or on a part turned away). `radius` is in layer pixels at that frame; by default a
+small blemish's size for that face. `{u, v, r?}` (UV pixels of the face layout, as `skin.spots`
+reports them) adds a place directly. `keep: true` keeps the mark instead (the retouch, its filter
+included, leaves it alone; stored as a hand-made spot switched off), and the answer's `action` says
+which (`heal` or `keep`). Up to 40 such spots; the same mark twice is refused (for one
+not followed yet the error says so: Analyze follows it). The spot is healed (or kept) whatever its
+colour: on the clicked frame at once (`pending` in `skin.spots`), and on the others once a background
+job has followed it through the clip. The add starts one (or queues it behind a
+running job, or until the models are loaded). `u` and `v` go from 0 to 1024. `wait: true` loads the models first (refusing, with nothing added, when they cannot
+be), blocks, and fails saying why when the spot still is not followed at the end. The session
+keeps the last analysis' per-frame face data, so that job only follows the new spots ("Following your
+spots", `progress.trackOnly`, step 6); once the project was reopened it looks at the faces first
+("Looking at the faces for your spots"). What the stored analysis holds stays as it is. `skin.spots
+{layer?, effect?, time?}` lists every spot: `index` (hand-made ones first), `kind` (`auto` or
+`manual`), `mole` (an automatic spot kept by default because it looks like a mole), `action` (what
+the choices ask for: `heal`, or `keep`: the retouch and its filter leave it alone), `enabled`
+(`action` is `heal`), `uv`, `tracked`, `healed` (the analysis heals it where its action is `heal`), `left`
+(why it is left alone in every frame: `no_mark`, `lost`, `edge`, or null; a hand-made one only when no
+frame shows its place), `pending` (healed on the clicked frame alone so far), `place` (`x, y, r` in
+layer pixels, `alpha` and `amount` at that time, or null: the mark's exact place where it is healed
+then, else the tracker's) and `track` (the tracker's place `x, y, r, alpha`, or null). `skin.spot.set {index, enabled}` makes any spot healed (`true`) or kept (`false`) at render time
+(no new analysis; an automatic spot stays as chosen when a later analysis finds the same mark
+again: a kept mark stays kept whatever a later analysis thinks of it, and a mole healed stays
+healed), and `skin.spot.remove {index}` removes a hand-made one with its tracks. Each command is one undo step,
+and the tracks a job writes for an added spot are none, whenever it ends and whatever was edited
+meanwhile. The choices are kept in hidden parameters of the effect apart from the analysis, which
+never clears them. `skin.status` also reports `manual`, `kept` (marks left alone: moles and the
+user's kept marks, hand-made ones not followed yet included), `switchedOff` (spots the
+user keeps: hand-made and automatic ones), `untracked`
+(hand-made spots not followed yet), `queued`, `healed` (enabled spots the analysis heals) and
+`leftAlone` (enabled spots it leaves alone); its `spotIndices` and `here` use the indices of
+`skin.spots`. No job is stopped by an undo, a redo, a history jump or an edit, unless its effect
+is gone with it (removed, or its apply undone: that job is cancelled): one that ends where
+it has nothing to give (its add was undone) writes nothing, so that state stays as it was. A state
+shown by undo, redo or a history jump takes over the analysis of the state left when that is of
+the same frames and gives more (undoing the last of several quick adds leaves the earlier spots
+followed at once); for what it still lacks the instance is queued by itself, an analysis like a
+new instance's (the app starts those) and spots to follow like an add's (started on the next
+`skin.status` too). "More" is by spot: an analysis where the instance has none of these frames, or
+one that follows every hand-made spot the stored one follows and at least one more (the result of
+`skin.analyze` also replaces a stored one it merely differs from). What is stored holds the tracks
+of the hand-made spots the instance lists and of no others. Not after `skin.cancel` or a failed
+job: that instance is left alone until `skin.analyze`, an add, an edit that changes what its
+frames are made from or other models being loaded. Nor on a layer no job can start on (an
+adjustment layer, no frame inside the composition, too many frames), until that is no longer so.
+In the app a finished job waits to be written while a dialog is open, since its Cancel may put the
+project back as it was; `skin.analyze` and `skin.spot.add {wait}` then answer that a finished
+analysis is waiting to be written, and no other job starts meanwhile.
+And not for spots a job was given and could not follow: they stay `untracked`. The same is
+queued on the next poll (the app's, or `skin.status`) for a project put in place in any other
+way, such as a dialog's Cancel or a spot list changed with `prop.set`. A job that ends
+while its layer's group is locked writes nothing (an error toast says so), and the instance is
+done again once the group is unlocked. An atomic `batch` that fails does not take back an analysis
+written while it ran. `skin.analyze` during a job that only follows hand-made spots stops it and
+makes the full analysis asked for (with `wait`, to the end).
+
+In the app, Effect Controls' Edit Spots button (`effectControls.skin.<uid>.editSpots`) arms the
+Composition viewer for that instance: it draws a circle at every spot placed on the frame shown
+(`viewer.skinSpots.<uid>.<index>`, labelled `auto` or `manual`, then ` mole` for a mole, ` keep`
+for a kept mark and ` left:<why>` for one the analysis leaves alone, e.g. `auto mole keep`): solid
+circles heal, dashed light-blue ones are kept. A click with the Selection tool
+(`viewer.skinSpots.<uid>`, labelled with the hover's hint) on a circle switches the spot between healed
+and kept, with Alt held on a hand-made one removes it, and elsewhere adds one at that point of the
+layer (with Alt held, a kept one: `keep: true`). The list of the clicks
+(`viewer.skinSpots.<uid>.legend`, `open` or `folded`) folds away under the pointer. Errors go to the
+status line. Esc or the button again ends it; Space, the Hand and Zoom tools and the other tools
+keep the viewer's clicks.
+
+```sh
+effectcraft-cli exec skin.spot.add '{"layer":"#1","time":2.5,"x":546,"y":771,"wait":true}' clip.ecproj --save --json
+effectcraft-cli exec skin.spots '{"layer":"#1","time":2.5}' clip.ecproj --json
+```
+
 `mask.interpolate` (Window ▸ Mask Interpolation ▸ Apply) adds in-between Mask Path keys between
 each pair of selected Mask Path keys (or the existing keys at `times`, in seconds), giving both
 ends the same vertex count with a matched correspondence. Options: `keyframeRate` (number or

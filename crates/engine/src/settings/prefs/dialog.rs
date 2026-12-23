@@ -53,8 +53,8 @@ pub enum Item {
     /// The browser's storage manager (web app only, `storage.*`): usage and quota, persistent
     /// storage, Clear buttons. Not shown where there is no browser storage.
     BrowserStorage,
-    /// A task's trained models (`roto.models`, `face.models`): authors, licence, size, install,
-    /// choose.
+    /// A task's trained models (`roto.models`, `face.models`, `skin.models`): authors, licence,
+    /// size, install, choose (Skin Retouch has nothing to choose).
     Models(effectcraft_segment::Task),
     /// The Plug-in Library (`library.*`): the community catalog's packages, installed ones,
     /// install / update / remove.
@@ -383,6 +383,17 @@ pub fn pages() -> Vec<Page> {
             ],
         },
         Page {
+            id: "skin",
+            title: "Skin Retouch",
+            items: vec![
+                Section("Skin Models"),
+                Note(
+                    "The Skin Retouch effect (Blur & Sharpen) uses the skin model below together with the Face Landmarker, which keeps it off the eyes, brows and lips. With both installed it is used right away; without them the effect leaves the image unchanged. Models are open source, downloaded only when you ask, and checked against their published SHA-256.",
+                ),
+                Models(effectcraft_segment::Task::Skin),
+            ],
+        },
+        Page {
             id: "library",
             title: "Plug-in Library",
             items: vec![
@@ -447,6 +458,9 @@ pub fn pages_json() -> Value {
                     Item::MemoryUse => json!({"memoryUse": "help.systemInfo → caches.budget / caches.inUse (what Layerfold's caches may use, and use now)"}),
                     Item::BrowserStorage => json!({"browserStorage": "storage.info / storage.persist / storage.clear (web app)"}),
                     Item::PluginLibrary => json!({"pluginLibrary": "library.list / library.refresh / library.install / library.update / library.uninstall"}),
+                    Item::Models(effectcraft_segment::Task::Skin) => {
+                        json!({"models": "skin.models / skin.model.download / skin.model.install / skin.model.remove (with face.model.download / face.model.install for the Face Landmarker)"})
+                    }
                     Item::Models(task) => {
                         let p = if *task == effectcraft_segment::Task::Face { "face" } else { "roto" };
                         json!({"models": format!("{p}.models / {p}.model.select / {p}.model.download / {p}.model.install / {p}.model.remove"), "key": format!("{p}.model")})

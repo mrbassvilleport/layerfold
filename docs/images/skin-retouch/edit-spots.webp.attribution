@@ -1,0 +1,8 @@
+asset:        edit-spots.webp
+title:        Demo: Edit Spots
+author:       Layerfold contributors
+source:       original work
+license:      MIT OR Apache-2.0
+license-file: LICENSE-MIT
+added:        2026-12-23 by Layerfold contributors (Claude agent, editor/scripts/demo/skin.py)
+notes:        Layerfold's viewer with clip B; the cursor, the caption and the enlarged inset are drawn on top. The person does not exist: AI-generated still (MOSS-Image, Apache-2.0 model) animated with LTX-2.5, whose licence claims no rights in its output and asks that it be marked as machine generated.

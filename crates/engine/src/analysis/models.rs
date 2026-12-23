@@ -1,10 +1,16 @@
-//! Trained models (Settings ▸ Roto Brush and Settings ▸ Face Tracking; `roto.model*` and
-//! `face.model*` commands): which models the registry offers (`effectcraft_segment::MODELS`, all
-//! open source), which are installed (in the `models` folder), installing one from a file or
-//! downloading the official weights (verified against the registry's SHA-256 either way, and kept
-//! with a notice naming their authors and licence), choosing one per task, and loading it in the
-//! background: into the Roto Brush effect (`effects::roto::set_model`) or the face tracker
-//! ([`Models::face`]).
+//! Trained models (Settings ▸ Roto Brush, Settings ▸ Face Tracking and Settings ▸ Skin Retouch;
+//! `roto.model*`, `face.model*` and `skin.model*` commands): which models the registry offers
+//! (`effectcraft_segment::MODELS`, all open source), which are installed (in the `models` folder),
+//! installing one from a file or downloading the official weights (verified against the registry's
+//! SHA-256 either way, and kept with a notice naming their authors and licence), choosing one per
+//! task, and loading it in the background: into the Roto Brush effect (`effects::roto::set_model`),
+//! the face tracker ([`Models::face`]) or the Skin Retouch effect (`effects::skin_retouch::set_models`).
+//!
+//! Skin Retouch has no classic engine and nothing to choose: the installed segmentation model is
+//! used. It also needs the Face Landmarker file (Face Tracking's model, whichever engine face
+//! tracking uses): the effect gets both or neither, so it never smooths without its protected
+//! eyes, brows and lips. Its landmarker is a second instance with lower thresholds
+//! ([`SKIN_FACE_THRESHOLDS`]); the tracker's own keeps MediaPipe's defaults.
 //!
 //! Weights are never bundled: the install stays small and nothing is fetched unless asked for.
 //! Downloads use the system's `curl` (shipped with Windows 10+, macOS and most Linux systems),
@@ -17,6 +23,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use effectcraft_segment::face::FaceModel;
+use effectcraft_segment::mediapipe::{FaceLandmarker, Thresholds};
+use effectcraft_segment::selfie::SkinModel;
 use effectcraft_segment::{self as seg, Loaded, ModelInfo, Task};
 use serde_json::{Value, json};
 use web_time::Instant;
@@ -51,6 +59,11 @@ pub struct Status {
 pub struct Models {
     roto: Arc<Mutex<Status>>,
     face: Arc<Mutex<Status>>,
+    /// Skin Retouch's lane: it loads the segmentation model and its own landmarker together.
+    skin: Arc<Mutex<Status>>,
+    /// Whether both of Skin Retouch's files were installed when last looked up (whenever they may
+    /// have changed): Effect Controls asks every frame it draws and must not touch the disk.
+    skin_installed: std::sync::atomic::AtomicBool,
     face_model: FaceSlot,
 }
 
@@ -59,6 +72,7 @@ impl Models {
         match task {
             Task::Mask => &self.roto,
             Task::Face => &self.face,
+            Task::Skin => &self.skin,
         }
     }
 
@@ -81,16 +95,28 @@ impl Models {
     pub(crate) fn set_active(&self, task: Task, model: Option<Loaded>) {
         activate(self.lane(task), &self.face_model, task, model);
     }
+
+    /// [`Self::set_active_if_current`] for Skin Retouch's pair.
+    #[cfg(test)]
+    pub(crate) fn set_skin_if_current(&self, face: Arc<FaceLandmarker>, skin: Arc<dyn SkinModel>, generation: u64) -> bool {
+        activate_skin_if_current(&self.skin, face, skin, generation)
+    }
 }
 
 type FaceSlot = Arc<Mutex<Option<Arc<dyn FaceModel>>>>;
 
+/// The landmarker thresholds Skin Retouch's look was tuned with: lower than MediaPipe's 0.5, so
+/// the mesh (and with it the protected eyes, brows and lips) holds through three-quarter turns.
+pub const SKIN_FACE_THRESHOLDS: Thresholds = Thresholds { detection: 0.3, presence: 0.3, tracking: 0.3 };
+
 /// Put a loaded model to use (or drop `task`'s): Roto Brush's lives in the effect, the face
-/// tracker's in `face`.
+/// tracker's in `face`. Skin Retouch's slot is only filled with both of its models
+/// ([`activate_skin_if_current`]): here it is emptied whatever `model` is.
 fn activate(lane: &Arc<Mutex<Status>>, face: &FaceSlot, task: Task, model: Option<Loaded>) {
-    let id = model.as_ref().map(|m| match m {
+    let id = model.as_ref().filter(|_| task != Task::Skin).map(|m| match m {
         Loaded::Mask(m) => m.info().id.to_string(),
         Loaded::Face(m) => m.info().id.to_string(),
+        Loaded::Skin(m) => m.info().id.to_string(),
     });
     match (task, model) {
         (Task::Mask, Some(Loaded::Mask(m))) => crate::effects::roto::set_model(Some(m)),
@@ -103,8 +129,23 @@ fn activate(lane: &Arc<Mutex<Status>>, face: &FaceSlot, task: Task, model: Optio
                 };
             }
         }
+        (Task::Skin, _) => crate::effects::skin_retouch::set_models(None, None),
     }
     set(lane, |s| s.active = id);
+}
+
+/// Hand Skin Retouch both of its models unless the installed files changed since the load started
+/// (`generation`); whether they were handed over. Checked and done under the lane's lock, like
+/// [`activate_if_current`], so a removal can't slip between them.
+fn activate_skin_if_current(lane: &Arc<Mutex<Status>>, face: Arc<FaceLandmarker>, skin: Arc<dyn SkinModel>, generation: u64) -> bool {
+    let Ok(mut s) = lane.lock() else { return false };
+    if s.generation != generation {
+        return false;
+    }
+    let id = skin.info().id.to_string();
+    crate::effects::skin_retouch::set_models(Some(face), Some(skin));
+    s.active = Some(id);
+    true
 }
 
 /// [`activate`] a freshly loaded model unless the choice changed since the load started (`generation`); whether it
@@ -117,6 +158,7 @@ fn activate_if_current(lane: &Arc<Mutex<Status>>, face: &FaceSlot, task: Task, m
     let id = match &model {
         Loaded::Mask(m) => m.info().id.to_string(),
         Loaded::Face(m) => m.info().id.to_string(),
+        Loaded::Skin(m) => m.info().id.to_string(),
     };
     match (task, model) {
         (Task::Mask, Loaded::Mask(m)) => crate::effects::roto::set_model(Some(m)),
@@ -142,6 +184,8 @@ struct Kind {
     /// Command prefix and settings key section.
     prefix: &'static str,
     label: &'static str,
+    /// Whether a built-in engine works without a model (listed first, chosen by `classical`).
+    classic: bool,
     classic_name: &'static str,
     classic_description: &'static str,
 }
@@ -149,6 +193,7 @@ struct Kind {
 const ROTO: Kind = Kind {
     prefix: "roto",
     label: "Roto Brush",
+    classic: true,
     classic_name: "Classic (graph cut)",
     classic_description: "Built in: colour models and graph cuts, propagated by optical flow. Always available.",
 };
@@ -156,16 +201,25 @@ const ROTO: Kind = Kind {
 const FACE: Kind = Kind {
     prefix: "face",
     label: "Face Tracking",
+    classic: true,
     classic_name: "Classic (shape model)",
     classic_description: "Built in: a skin colour model, facial feature shapes and a fitted face shape model. Best on front-facing, evenly lit faces. Always available.",
 };
+
+const SKIN: Kind = Kind { prefix: "skin", label: "Skin Retouch", classic: false, classic_name: "", classic_description: "" };
 
 fn kind(task: Task) -> &'static Kind {
     match task {
         Task::Mask => &ROTO,
         Task::Face => &FACE,
+        Task::Skin => &SKIN,
     }
 }
+
+/// What Skin Retouch says in Effect Controls while it passes the image through (`None`: it works).
+pub const SKIN_NEEDS_MODELS: &str = "Skin Retouch needs two trained models, MediaPipe Multiclass Selfie Segmentation and MediaPipe Face Landmarker: install them in Settings ▸ Skin Retouch. Until then it leaves the image unchanged.";
+pub const SKIN_LOADING: &str = "Skin Retouch's models are loading: until they are, it leaves the image unchanged.";
+pub const SKIN_FAILED: &str = "Skin Retouch's models failed to load, so it leaves the image unchanged: remove them and install them again in Settings ▸ Skin Retouch, which shows the error.";
 
 /// How long a Roto Brush model may sit unused before its memory is freed.
 const ROTO_MODEL_IDLE: Duration = Duration::from_secs(600);
@@ -191,6 +245,8 @@ impl Session {
         match task {
             Task::Mask => &self.prefs.roto.model,
             Task::Face => &self.prefs.face.model,
+            // Nothing to choose: the registry's (only) skin model is used once it is installed.
+            Task::Skin => seg::SELFIE_MULTICLASS.id,
         }
     }
 
@@ -198,6 +254,7 @@ impl Session {
         let slot = match task {
             Task::Mask => &mut self.prefs.roto.model,
             Task::Face => &mut self.prefs.face.model,
+            Task::Skin => return,
         };
         let changed = slot != id;
         if changed {
@@ -217,13 +274,17 @@ impl Session {
 
     /// Load (or drop) the models Settings chooses; called whenever settings change.
     pub fn apply_models(&mut self) {
-        for task in [Task::Mask, Task::Face] {
+        for task in [Task::Mask, Task::Face, Task::Skin] {
             self.apply_model(task, false);
         }
     }
 
     /// Load (or drop) `task`'s chosen model; `wait`: before returning (scripts and agents).
     fn apply_model(&mut self, task: Task, wait: bool) {
+        if task == Task::Skin {
+            self.apply_skin_models(wait);
+            return;
+        }
         let want = self.chosen_model(task).to_string();
         let lane = self.models.lane(task).clone();
         let st = self.models.status(task);
@@ -256,6 +317,131 @@ impl Session {
     /// The Roto Brush model in use (`None`: the classic engine).
     pub fn models_roto_active(&self) -> Option<String> {
         self.models.status(Task::Mask).active
+    }
+
+    /// Where Skin Retouch's two files are installed: the skin model's and the Face Landmarker's.
+    /// Remembers whether both are there, for [`Session::skin_retouch_notice`].
+    fn skin_model_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        let paths = self.model_path(&seg::SELFIE_MULTICLASS).zip(self.model_path(&seg::FACE_LANDMARKER));
+        self.models.skin_installed.store(paths.is_some(), std::sync::atomic::Ordering::Relaxed);
+        paths
+    }
+
+    /// Whether any comp of the project has a Skin Retouch effect.
+    pub fn uses_skin_retouch(&self) -> bool {
+        self.project.comps().flat_map(|(_, c)| c.layers.iter()).any(|l| {
+            l.effects().is_some_and(|fx| {
+                fx.groups().any(|g| matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect } if effect == crate::effects::skin_retouch::ID))
+            })
+        })
+    }
+
+    /// Make sure Skin Retouch has its models before a render that runs it (a render queue job,
+    /// `render.frame`, a CLI render): the models load in the background after start-up and after
+    /// an install, and until they are in place the effect leaves the frames unchanged. Does
+    /// nothing when the project has no Skin Retouch or a file is missing (the effect then
+    /// passes through, as Effect Controls says). With `wait`, a load under way is waited for and
+    /// one not started (or left stale: a file changed while the pair loaded in a session without
+    /// a UI polling it) is run here. Once per render, never per frame.
+    pub fn ensure_skin_models(&self, wait: bool) -> std::result::Result<(), String> {
+        let id = seg::SELFIE_MULTICLASS.id;
+        if self.models.status(Task::Skin).active.as_deref() == Some(id) || !self.uses_skin_retouch() || self.skin_model_paths().is_none() {
+            return Ok(());
+        }
+        if wait {
+            self.wait_model_worker(Task::Skin, id)?;
+        }
+        self.apply_skin_models(wait);
+        let st = self.models.status(Task::Skin);
+        if st.active.as_deref() == Some(id) {
+            return Ok(());
+        }
+        Err(st.load_error.map_or_else(|| "Skin Retouch's models are still loading".to_string(), |e| format!("Skin Retouch's models failed to load: {e}")))
+    }
+
+    /// [`Session::ensure_skin_models`] before a render, waiting: a failure is already reported in
+    /// Settings and Effect Controls, and the render goes on (the effect passes through).
+    pub(crate) fn prepare_skin_retouch(&self) {
+        if let Err(e) = self.ensure_skin_models(true) {
+            log::warn!("{e}");
+        }
+    }
+
+    /// Load Skin Retouch's pair when both files are installed, or empty its slot when either is
+    /// missing. The landmarker is loaded again here (not shared with face tracking) because the
+    /// effect needs other thresholds and must not depend on which engine face tracking uses.
+    fn apply_skin_models(&self, wait: bool) {
+        let st = self.models.status(Task::Skin);
+        let Some((skin_path, face_path)) = self.skin_model_paths() else {
+            // (only a slot this session filled: another session's must not be emptied by this one)
+            if st.active.is_some() {
+                self.models.set_active(Task::Skin, None);
+            }
+            return;
+        };
+        let (skin, face) = (&seg::SELFIE_MULTICLASS, &seg::FACE_LANDMARKER);
+        if st.active.as_deref() == Some(skin.id) || st.busy.is_some() || st.load_error.is_some() {
+            return;
+        }
+        let lane = self.models.skin.clone();
+        let generation = st.generation;
+        spawn(&lane, SKIN.label, format!("Loading {} and {}…", skin.name, face.name), wait, Some(generation), skin.id, move |status| {
+            let Loaded::Skin(segmenter) = load_file(&skin_path, skin.id)? else { return Err(format!("{} is not a skin model", skin.name)) };
+            let landmarker = load_landmarker(&face_path)?;
+            // the files changed while this loaded: drop the models, `poll_models` starts again
+            if !activate_skin_if_current(status, landmarker, segmenter, generation) {
+                return Ok(String::new());
+            }
+            Ok(format!("{}: {} and {} loaded", SKIN.label, skin.name, face.name))
+        });
+    }
+
+    /// One of Skin Retouch's files was installed or removed: forget a failed load, make a load
+    /// still reading the old files stale, and load the pair again (or empty the slot). `wait`: the
+    /// pair is loaded before returning, when both files are there.
+    fn skin_files_changed(&mut self, wait: bool) -> std::result::Result<(), String> {
+        set(&self.models.skin, |s| {
+            s.error = None;
+            s.error_model = None;
+            s.load_error = None;
+            s.generation = s.generation.wrapping_add(1);
+        });
+        if self.skin_model_paths().is_none() {
+            if self.models.status(Task::Skin).active.is_some() {
+                self.models.set_active(Task::Skin, None);
+            }
+            return Ok(());
+        }
+        let id = seg::SELFIE_MULTICLASS.id;
+        if self.models.status(Task::Skin).active.as_deref() == Some(id) {
+            return Ok(());
+        }
+        if wait {
+            self.wait_model_worker(Task::Skin, id)?;
+        }
+        self.apply_skin_models(wait);
+        let status = self.models.status(Task::Skin);
+        if wait && status.active.as_deref() != Some(id) {
+            return Err(status.load_error.unwrap_or_else(|| format!("{id} is not loaded: try again when the model worker is ready")));
+        }
+        Ok(())
+    }
+
+    /// Why Skin Retouch leaves the image unchanged (`None`: it has both models): [`SKIN_NEEDS_MODELS`],
+    /// [`SKIN_FAILED`] or [`SKIN_LOADING`]. Reads no files (Effect Controls asks every frame): whether
+    /// they are installed is what the last look-up found.
+    pub fn skin_retouch_notice(&self) -> Option<&'static str> {
+        let st = self.models.status(Task::Skin);
+        if st.active.is_some() {
+            return None;
+        }
+        if !self.models.skin_installed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Some(SKIN_NEEDS_MODELS);
+        }
+        if st.load_error.is_some() {
+            return Some(SKIN_FAILED);
+        }
+        Some(SKIN_LOADING)
     }
 
     /// Only installing the chosen model is a retry of that model's failed load.
@@ -424,7 +610,7 @@ impl Session {
     /// Finish what the model workers did: a toast, and loading a model that just arrived.
     pub fn poll_models(&mut self) {
         self.unload_idle_roto_model();
-        for task in [Task::Mask, Task::Face] {
+        for task in [Task::Mask, Task::Face, Task::Skin] {
             let done = self.models.lane(task).lock().ok().and_then(|mut s| s.done.take());
             if let Some((message, error)) = done {
                 // a discarded (stale) load has no message
@@ -432,6 +618,10 @@ impl Session {
                     self.events.push(crate::Event::Toast { message, error });
                 }
                 self.apply_model(task, false);
+                // a Face Landmarker that just arrived may complete Skin Retouch's pair
+                if task == Task::Face {
+                    self.apply_model(Task::Skin, false);
+                }
             }
         }
     }
@@ -445,6 +635,16 @@ fn load_file(path: &Path, id: &str) -> std::result::Result<Loaded, String> {
         return effectcraft_sam2::mask::load(&bytes).map(|m| Loaded::Mask(m));
     }
     seg::load(id, &bytes)
+}
+
+/// Skin Retouch's own Face Landmarker, with [`SKIN_FACE_THRESHOLDS`]; verified like every load.
+fn load_landmarker(path: &Path) -> std::result::Result<Arc<FaceLandmarker>, String> {
+    let m = &seg::FACE_LANDMARKER;
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if bytes.len() as u64 != m.size || seg::sha256::hex(&bytes) != m.sha256 {
+        return Err(format!("{} does not match the published file (size or SHA-256 differs)", m.name));
+    }
+    Ok(Arc::new(FaceLandmarker::from_task(&bytes)?.with_thresholds(SKIN_FACE_THRESHOLDS)))
 }
 
 /// Run `job` on a worker thread (`wait`: right here), reporting through `status` (desktop; the
@@ -550,15 +750,18 @@ fn list(s: &mut Session, task: Task) -> Result<Value> {
     let k = kind(task);
     let st = s.models.status(task);
     let chosen = s.chosen_model(task).to_string();
-    let mut v = vec![json!({
-        "id": seg::CLASSICAL,
-        "name": k.classic_name,
-        "description": k.classic_description,
-        "licence": "MIT OR Apache-2.0",
-        "installed": true,
-        "selected": chosen == seg::CLASSICAL,
-        "active": st.active.is_none(),
-    })];
+    let mut v = vec![];
+    if k.classic {
+        v.push(json!({
+            "id": seg::CLASSICAL,
+            "name": k.classic_name,
+            "description": k.classic_description,
+            "licence": "MIT OR Apache-2.0",
+            "installed": true,
+            "selected": chosen == seg::CLASSICAL,
+            "active": st.active.is_none(),
+        }));
+    }
     for m in target_models(task) {
         #[cfg(not(target_arch = "wasm32"))]
         let (recommended, hint) = (effectcraft_sam2::mask::recommended().id == m.id, effectcraft_sam2::mask::hint(m.id));
@@ -584,7 +787,18 @@ fn list(s: &mut Session, task: Task) -> Result<Value> {
             "active": st.active.as_deref() == Some(m.id),
         }));
     }
-    Ok(json!({"models": v, "busy": st.busy, "error": st.error, "folder": s.models_dir().map(|d| d.display().to_string())}))
+    let mut out = json!({"models": v, "busy": st.busy, "error": st.error, "folder": s.models_dir().map(|d| d.display().to_string())});
+    if task == Task::Skin {
+        // (looks the files up again: the notice reads what this finds)
+        let _ = s.skin_model_paths();
+        out["loadError"] = json!(st.load_error);
+        // The effect's other model, installed with face.model.install / face.model.download.
+        let f = &seg::FACE_LANDMARKER;
+        out["faceLandmarker"] = json!({"id": f.id, "name": f.name, "installed": s.model_path(f).is_some(), "url": f.url});
+        out["ready"] = json!(st.active.is_some());
+        out["notice"] = json!(s.skin_retouch_notice());
+    }
+    Ok(out)
 }
 
 /// After a `wait`: the job's failure, as the command's.
@@ -632,7 +846,16 @@ fn install(s: &mut Session, p: &Value, task: Task) -> Result<Value> {
     };
     let dest = install_bytes(&dir, m, &bytes).map_err(|e| bad(&cmd, e))?;
     let wait = b_p(p, "wait").unwrap_or(false);
-    s.retry_installed_model(task, m.id, wait).map_err(|error| bad(&cmd, error))?;
+    if task == Task::Skin {
+        s.skin_files_changed(wait).map_err(|error| bad(&cmd, error))?;
+    } else {
+        s.retry_installed_model(task, m.id, wait).map_err(|error| bad(&cmd, error))?;
+    }
+    if task == Task::Face {
+        // Skin Retouch reports its own load through its lane (Settings, a toast): installing the
+        // face model does not fail on it.
+        let _ = s.skin_files_changed(wait);
+    }
     Ok(json!({"id": m.id, "path": dest.display().to_string()}))
 }
 
@@ -669,8 +892,15 @@ fn download(s: &mut Session, p: &Value, task: Task) -> Result<Value> {
     });
     if wait {
         waited(s, task, &cmd)?;
-        s.apply_model(task, true);
-        waited(s, task, &cmd)?;
+        if task == Task::Skin {
+            s.skin_files_changed(true).map_err(|error| bad(&cmd, error))?;
+        } else {
+            s.apply_model(task, true);
+            waited(s, task, &cmd)?;
+        }
+        if task == Task::Face {
+            let _ = s.skin_files_changed(true);
+        }
         return Ok(json!({"id": m.id, "installed": true}));
     }
     Ok(json!({"id": m.id, "downloading": true}))
@@ -685,6 +915,10 @@ fn remove(s: &mut Session, p: &Value, task: Task) -> Result<Value> {
     std::fs::remove_file(&path).map_err(|e| EngineError::Other(format!("cannot remove {}: {e}", path.display())))?;
     if let Some(dir) = path.parent() {
         let _ = std::fs::remove_file(notice_path(dir, m));
+    }
+    if matches!(task, Task::Face | Task::Skin) {
+        // Skin Retouch loses one of its pair: it passes the image through again.
+        let _ = s.skin_files_changed(false);
     }
     Ok(json!({"removed": true}))
 }
@@ -749,6 +983,32 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| download(s, p, Task::Face)
         ),
         cmd!("face.model.remove", "Remove Face Tracking Model", [], None, "{id}", always, |s, p| remove(s, p, Task::Face)),
+        // Skin Retouch: no classic engine and nothing to select; the installed model is used once
+        // the Face Landmarker (face.model.*) is installed too.
+        query!("skin.models", "Skin Retouch Models", "{} (also: faceLandmarker {id, name, installed}, ready, notice)", |s, _| list(s, Task::Skin)),
+        cmd!(
+            "skin.model.install",
+            "Install Skin Retouch Model",
+            [],
+            None,
+            "{path: model file, id?, wait?} — verified against the registry's SHA-256; used as soon as the Face Landmarker is installed too",
+            always,
+            |s, p| install(s, p, Task::Skin)
+        ),
+        cmd!(
+            "skin.model.download",
+            "Download Skin Retouch Model",
+            [],
+            None,
+            "{id: mediapipe-selfie-multiclass, wait?} — the official model, verified (desktop; uses the system curl)",
+            always,
+            |s, p| download(s, p, Task::Skin)
+        ),
+        cmd!("skin.model.remove", "Remove Skin Retouch Model", [], None, "{id} — Skin Retouch passes the image through again", always, |s, p| remove(
+            s,
+            p,
+            Task::Skin
+        )),
     ]
 }
 

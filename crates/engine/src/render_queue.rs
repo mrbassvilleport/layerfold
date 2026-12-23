@@ -633,6 +633,7 @@ impl Session {
             return Err("a render is already in progress".into());
         }
         self.poll_render();
+        self.prepare_skin_retouch();
         let exporter = self.exporter.clone().ok_or("export is not available in this build")?;
         let formats = exporter.formats();
         let (mut items, mut problems) = self.queued_outputs(&formats);
