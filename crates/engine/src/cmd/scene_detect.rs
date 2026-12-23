@@ -169,7 +169,7 @@ fn split(s: &mut Session, cid: ItemId, lid: LayerId, mode: Mode, cuts: &[Tick]) 
             super::edit::inherit_layer_groups(cm, src, copy);
         }
         proj.next_id = next;
-        st.selected_layers = ids.clone();
+        super::layer::set_layers(st, ids.clone());
         Ok(ids)
     })?;
     let mut out = pieces.clone();

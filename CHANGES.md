@@ -1,7 +1,7 @@
 # What Layerfold changes in EffectCraft
 
-Layerfold is based on [EffectCraft](https://github.com/storytold/effectcraft) 0.26.0, tag `v0.26.0`,
-commit `c9339144c4ed1c5fc58292273b1c2c81c6116b58`. This file lists how it differs. It also serves as
+Layerfold is based on [EffectCraft](https://github.com/storytold/effectcraft) 0.27.0, tag `v0.27.0`,
+commit `f34b176a0ced3c852ecc5be9addffcfdbbdc1573`. This file lists how it differs. It also serves as
 the notice of modified files that the Apache-2.0 license asks for. To see every changed line, compare
 this repository with that tag. Most of the changes are in `crates/ui-egui/`, `crates/engine/`,
 `crates/project/` and `editor/`.
@@ -23,6 +23,10 @@ this repository with that tag. Most of the changes are in `crates/ui-egui/`, `cr
   a matte or an expression.
 - Rendering, solo, export (layered frames, Lottie, FCP XML, FCPXML, OTIO) and the `active`, `hasVideo`
   and `audioActive` values in expressions and scripts take groups into account.
+- AAF, OMF and EDL can't mark a clip as disabled, so an export to them leaves out the sound of muted
+  layers and, in AAF and EDL, the picture of hidden ones, by their own switch or a group's. A hidden
+  layer's sound is written like any other layer's. EffectCraft exports hidden and muted layers there as
+  ordinary clips, which show and play. (OMF never holds a picture.)
 - The camera tools' pivot under the cursor and scene centre, and the check that decides whether a frozen
   Object Matte is out of date, skip layers in a group with Video off, track matte sources included.
 - Precompose takes layers from one group level only, and the new layer takes their place in the group.
@@ -173,8 +177,12 @@ this repository with that tag. Most of the changes are in `crates/ui-egui/`, `cr
   they stop at startup on this toolchain. Release builds don't need it.
 - Interface tests share one copy of the system fallback fonts per process instead of copying them for
   every test window, which ran out of memory in a single test process (`crates/ui-egui/src/theme.rs`).
-- Font fallback for Arabic, Hebrew, Indic, Thai and CJK text no longer lets a loaded third-party font
-  replace the system family (`crates/text/src/fonts.rs`).
+- An export no longer leaves an empty `.effectcraft-cleanup-…` folder beside its output
+  (`crates/export/src/out/storage.rs`).
+- Two cleanups of the same disk cache folder running at once both finish
+  (`remove_folder` and `remove_owned_folder` in `disk_cache.rs`).
+- Invalid (NaN) values in HLG footage read as 0 on the GPU, also on AMD drivers
+  (`shaders/kernels.wgsl`).
 - The control channel's connection is no longer inherited by child processes such as the crash
   reporter, which kept a client from seeing the connection close (`apps/effectcraft/src/control_server.rs`).
 
@@ -200,9 +208,9 @@ a script can still write and read files through other commands, even with its pe
 - `ui.set` on the control channel no longer accepts a timeline zoom that would hang the program.
 - With Allow Scripts to Write Files and Access Network off, a script can no longer write a file it
   names through commands such as `file.saveCopy`. It can still save a project as `.ecproj`.
-- The control channel (`--control`) now asks for a token that the app saves in its settings folder for
-  your user, and closes a connection that doesn't send it within 10 seconds. See
-  `docs/control-protocol.md`.
+- The switch in the ArtCraft Launcher that lets agents control EffectCraft doesn't apply to Layerfold:
+  that permission is for another program. Agents connect through `effectcraft-cli mcp`, with
+  `--bridge` for a window started with `--control`.
 - `editor/scripts/setup.ps1` checks the hash of the Rust installer it downloads.
 - Layer ▸ Create (Shapes from Vector, Editable Text) no longer reads footage marked missing, and follows
   stored paths by the same rule as the rest of the project. Images it extracts from a vector file take
@@ -224,7 +232,9 @@ a script can still write and read files through other commands, even with its pe
 - All expressions share one JavaScript environment (from `crates/expr`). An expression that deliberately
   redefines a shared function can get around the locked group check. The result is an allowed delete,
   which Undo reverses.
-- Skin Retouch works with one face per frame, the one it is surest of.
+- Skin Retouch works with one face per frame, the one it is surest of. With two people in the picture
+  the smoothing can jump from one to the other, which flickers. Two copies of the layer, each masked
+  to one person and with its own Skin Retouch, get around it.
 - Skin Retouch looks at every frame on its own: about 0.2 s of CPU work for a new 1080×1920 frame, so
   frames that aren't cached yet play slowly. A face turned far from the camera can get no face mesh, and
   then eyes, brows and lips are protected only by the rougher segmentation mask. Checked on two clips.

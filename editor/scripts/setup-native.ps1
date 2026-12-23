@@ -26,7 +26,8 @@ try {
 Write-Host 'LLVM dlltool is ready for paths containing spaces.'
 
 # Rust's bundled MinGW libraries omit shlwapi, which webbrowser (and therefore eframe)
-# links, and propsys, which winsafe's shell feature links (craft-libs' Windows window code).
+# links, propsys, which winsafe's shell feature links (craft-libs' Windows window code), and mscms,
+# the display color profiles.
 # Use the official LLVM-MinGW package for these import libraries and Windows resources.
 # Keep Rust's linker and CRT: replacing them with LLVM-MinGW's CRT would mix runtimes.
 $manifest = Get-Content -LiteralPath (Join-Path $editorRoot 'native-tools.json') -Raw | ConvertFrom-Json
@@ -35,7 +36,7 @@ if ($manifest.directory -notmatch '^llvm-mingw-[0-9]{8}-msvcrt-x86_64$' -or $man
 }
 $nativeRoot = Join-Path $toolsDir $manifest.directory
 $readyFile = Join-Path $nativeRoot '.installed-sha256'
-$importNames = @('libshlwapi.a', 'libpropsys.a')
+$importNames = @('libshlwapi.a', 'libpropsys.a', 'libmscms.a')
 $importLibraries = @($importNames | ForEach-Object { Join-Path $nativeRoot "x86_64-w64-mingw32/lib/$_" })
 $windres = Join-Path $nativeRoot 'bin/x86_64-w64-mingw32-windres.exe'
 $requiredFiles = @($importLibraries) + @($windres, (Join-Path $nativeRoot 'bin/llvm-rc.exe'))

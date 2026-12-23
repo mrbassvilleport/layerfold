@@ -36,6 +36,9 @@ struct Snapshot {
     /// load they cost doesn't want them decoding again at every start.
     #[serde(default = "frames_on")]
     layer_frames: bool,
+    /// A width set with the Timeline splitter. Missing means automatic sizing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeline_outline_width: Option<f32>,
 }
 
 fn frames_on() -> bool {
@@ -53,6 +56,7 @@ impl Snapshot {
             saved_workspaces: ui.saved_workspaces.clone(),
             locked: ui.dock_locked,
             layer_frames: ui.timeline.layer_frames,
+            timeline_outline_width: ui.timeline.outline_width,
         }
     }
 
@@ -64,6 +68,7 @@ impl Snapshot {
         ui.saved_workspaces = self.saved_workspaces;
         ui.dock_locked = self.locked;
         ui.timeline.layer_frames = self.layer_frames;
+        ui.timeline.outline_width = self.timeline_outline_width;
         // Reserve restored viewer slots without restoring any project-specific composition
         // links. New Viewer allocates from this map, including after switching named layouts.
         for workspace in std::iter::once(&ui.dock).chain(ui.saved_workspaces.values()) {
@@ -178,6 +183,7 @@ impl WorkspaceStore {
             || self.saved.saved_workspaces != ui.saved_workspaces
             || self.saved.locked != ui.dock_locked
             || self.saved.layer_frames != ui.timeline.layer_frames
+            || self.saved.timeline_outline_width != ui.timeline.outline_width
     }
 
     pub(crate) fn save(&mut self, config: Option<&dyn ConfigStore>, ui: &UiState) -> Result<bool, String> {

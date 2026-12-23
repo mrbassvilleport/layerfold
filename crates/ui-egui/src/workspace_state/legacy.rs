@@ -109,6 +109,7 @@ pub(super) fn migrate(value: serde_json::Value, ui: &UiState) -> Result<Snapshot
         saved_workspaces: named(old.saved_workspaces, old.saved_floating)?,
         locked: false,
         layer_frames: ui.timeline.layer_frames,
+        timeline_outline_width: None,
     })
 }
 

@@ -52,6 +52,18 @@ fn ancestry(id: u64, parents: &HashMap<u64, Option<u64>>) -> Option<Vec<u64>> {
     Some(path)
 }
 
+/// Clear the parent of every group whose ancestry is no valid one. Returns the parents left.
+fn detach_invalid_parents(groups: &mut [LayerGroup]) -> HashMap<u64, Option<u64>> {
+    let mut parents: HashMap<_, _> = groups.iter().map(|g| (g.id, g.parent)).collect();
+    for g in groups {
+        if ancestry(g.id, &parents).is_none() {
+            g.parent = None;
+            parents.insert(g.id, None);
+        }
+    }
+    parents
+}
+
 impl Comp {
     /// The innermost folder containing a layer.
     pub fn layer_group(&self, layer: LayerId) -> Option<&LayerGroup> {
@@ -149,7 +161,6 @@ impl Comp {
         if self.layer_groups_are_valid() {
             return false;
         }
-        self.layer_groups.truncate(self.layers.len().saturating_mul(MAX_GROUP_DEPTH).min(10_000));
         let positions: HashMap<_, _> = self.layers.iter().enumerate().map(|(i, l)| (l.id, i)).collect();
         let mut ids = HashSet::new();
         self.layer_groups.retain_mut(|g| {
@@ -164,13 +175,23 @@ impl Comp {
             g.members.retain(|id| positions.contains_key(id) && seen.insert(*id));
             true
         });
-        let mut parents: HashMap<_, _> = self.layer_groups.iter().map(|g| (g.id, g.parent)).collect();
-        for g in &mut self.layer_groups {
-            if ancestry(g.id, &parents).is_none() {
-                g.parent = None;
-                parents.insert(g.id, None);
+        let limit = self.layers.len().saturating_mul(MAX_GROUP_DEPTH).min(10_000);
+        if self.layer_groups.len() > limit {
+            // Folders whose layers are gone make room first: cut by place in the list alone, one that
+            // still holds a layer could lose its lock and switches. Its ancestors count with it (no
+            // more of them than a valid file has).
+            let parents = detach_invalid_parents(&mut self.layer_groups);
+            let mut live = HashSet::new();
+            for g in self.layer_groups.iter().filter(|g| !g.members.is_empty()) {
+                let mut at = Some(g.id);
+                while let Some(id) = at.filter(|id| live.insert(*id)) {
+                    at = parents.get(&id).copied().flatten();
+                }
             }
+            self.layer_groups.retain(|g| live.contains(&g.id));
+            self.layer_groups.truncate(limit);
         }
+        let parents = detach_invalid_parents(&mut self.layer_groups);
         let paths: HashMap<_, _> = self.layer_groups.iter().map(|g| (g.id, ancestry(g.id, &parents).unwrap_or_default())).collect();
         let related = |a: u64, b: u64| paths.get(&a).is_some_and(|p| p.contains(&b)) || paths.get(&b).is_some_and(|p| p.contains(&a));
         let mut owners: HashMap<LayerId, Vec<u64>> = HashMap::new();

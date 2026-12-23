@@ -230,9 +230,11 @@ pub struct SkinAnalysis {
     /// it looked at (instance, Spots Key, `u, v, r`): not queued again by themselves, the outcome
     /// would be the same.
     skipped: Vec<((ItemId, LayerId, Uid), String, [f32; 3])>,
-    /// Instances whose job the user cancelled or that failed, with the Spots Key it was for: [`Session::settle_skin`] queues nothing for them while that is their key (the
-    /// same frames and models would end the same way), until work on them is asked for (Analyze,
-    /// an add). Else every undo would start the same job again.
+    /// Instances whose job the user cancelled or that failed, with the Spots Keys it was for:
+    /// [`Session::settle_skin`] queues nothing for them while one of those is their key (the same
+    /// frames and models would end the same way), until work on them is asked for (Analyze, an
+    /// add). Else every undo would start the same job again. A job that starts by itself for other
+    /// frames leaves them: undo and redo can bring the cancelled ones back.
     stopped: Vec<((ItemId, LayerId, Uid), String)>,
     /// A frontend may put back a project it noted earlier (a dialog with Cancel is open):
     /// finished jobs wait to be written, since the result would be dropped with the project.
@@ -253,7 +255,7 @@ impl SkinAnalysis {
 
     /// Work on `target` with the frames and models of `key` is not started by itself again.
     fn stop_for(&mut self, target: (ItemId, LayerId, Uid), key: String) {
-        self.stopped.retain(|(t, _)| *t != target);
+        self.stopped.retain(|(t, k)| *t != target || *k != key);
         self.stopped.push((target, key));
     }
 }
@@ -315,9 +317,10 @@ fn untracked_places(p: &Project, target: (ItemId, LayerId, Uid)) -> Vec<[f32; 3]
 /// Whether instance `target` has a stored analysis made from its frames as they are now (with the
 /// loaded models): no new analysis of it is wanted.
 fn analysis_current(p: &Project, target: (ItemId, LayerId, Uid)) -> bool {
-    let Some(l) = p.comp(target.0).and_then(|c| c.layer(target.1)) else { return false };
+    let Some(c) = p.comp(target.0) else { return false };
+    let Some(l) = c.layer(target.1) else { return false };
     let Some(g) = l.props.find_group(target.2) else { return false };
-    !str_of(g, SPOTS).is_empty() && spots_key(p, target.0, l, target.2).is_some_and(|k| k == str_of(g, SPOTS_KEY))
+    spots_key(p, target.0, l, target.2).is_some_and(|k| holds_analysis(c, l, g, &k))
 }
 
 /// The installed models' key while Skin Retouch has them (`None`: not loaded).
@@ -343,7 +346,31 @@ fn models_part(saved: &str) -> String {
 /// no models are loaded).
 pub fn spots_key(p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -> Option<String> {
     let models = loaded_models()?;
-    Some(full_key(frames_key::analysis_key(p, comp, layer, uid), &format!("{models:016x}")))
+    Some(full_key(frames_key::analysis_key(p, comp, layer, uid) + &cut_at(p, comp, layer), &format!("{models:016x}")))
+}
+
+/// Where the composition's end cuts a layer that goes on past it (`""`: it doesn't). The analysis
+/// stops there, so a longer composition shows frames it has not seen.
+fn cut_at(p: &Project, comp: ItemId, layer: &Layer) -> String {
+    p.comp(comp).filter(|c| layer.out_point > c.duration).map(|c| format!("@{}", c.duration.0)).unwrap_or_default()
+}
+
+/// Whether the analysis `text` is of another number of frames than `layer` has now. (More frames
+/// than an analysis can have are other ones too.)
+fn other_length(comp: &Comp, layer: &Layer, text: &str) -> bool {
+    let frames = skin_retouch::heal_tracks_of(text).map(|t| t.frames).or_else(|| HealTracks::decode(text).map(|t| t.frames));
+    frames.is_some_and(|n| match frame_timing(comp, layer) {
+        Ok((times, ..)) => times.len() != n,
+        Err(_) => frame_count(comp, layer) > MAX_FRAMES as i128,
+    })
+}
+
+/// Whether instance `g` holds an analysis of `layer`'s frames as they are now, whose Spots Key is
+/// `key`. The key alone doesn't tell: one saved before it held the composition's end can match
+/// after the composition was made longer.
+fn holds_analysis(comp: &Comp, layer: &Layer, g: &PropGroup, key: &str) -> bool {
+    let text = str_of(g, SPOTS);
+    !text.is_empty() && str_of(g, SPOTS_KEY) == key && !other_length(comp, layer, text)
 }
 
 /// Clear analyses that no longer match their layer (or the loaded models), after an edit.
@@ -363,7 +390,11 @@ pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, 
                 let saved = str_of(g, SPOTS_KEY);
                 let analysed = !str_of(g, SPOTS).is_empty();
                 let models = models_part(saved);
-                if analysed && !frames_key::analysis_key_matches(before, after, *cid, l, g.uid, saved, |k| full_key(k, &models)) {
+                let cut = cut_at(after, *cid, l);
+                // (judged by themselves: a key saved before it held the cut says nothing of it, and
+                // such an analysis may be of fewer frames than the layer shows since)
+                let recut = analysed && (old_layer.is_some_and(|ol| cut_at(before, *cid, ol) != cut) || other_length(c, l, str_of(g, SPOTS)));
+                if analysed && (recut || !frames_key::analysis_key_matches(before, after, *cid, l, g.uid, saved, |k| full_key(k + &cut, &models))) {
                     clear.push((*cid, l.id, g.uid));
                     todo.push((*cid, l.id, g.uid));
                 } else if !analysed && old_layer.and_then(|ol| ol.props.find_group(g.uid)).is_none() {
@@ -385,14 +416,19 @@ pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, 
     todo
 }
 
+/// About how many comp frames `layer` has inside the composition.
+fn frame_count(comp: &Comp, layer: &Layer) -> i128 {
+    let fd = comp.frame_duration();
+    let lo = comp.frame_rate.snap_nearest(layer.in_point.max(Tick::ZERO));
+    let hi = layer.out_point.min(comp.duration);
+    if fd.0 > 0 && hi > lo { (i128::from(hi.0) - i128::from(lo.0)).div_euclid(i128::from(fd.0)) + 1 } else { 0 }
+}
+
 /// The comp times analysed (Warp Stabilizer's: every comp frame from In to Out inside the comp),
 /// the layer time of the first and the layer-time step between frames (see the module doc).
 pub(crate) fn frame_timing(comp: &Comp, layer: &Layer) -> Result<(Vec<Tick>, f64, f64), String> {
     // Counted before the list is built: an absurd layer must not allocate it.
-    let fd = comp.frame_duration();
-    let lo = comp.frame_rate.snap_nearest(layer.in_point.max(Tick::ZERO));
-    let hi = layer.out_point.min(comp.duration);
-    let count = if fd.0 > 0 && hi > lo { (i128::from(hi.0) - i128::from(lo.0)).div_euclid(i128::from(fd.0)) + 1 } else { 0 };
+    let count = frame_count(comp, layer);
     if count > MAX_FRAMES as i128 + 1 {
         return Err(format!("the layer is about {count} frames long: Skin Retouch analyses at most {MAX_FRAMES} frames, so trim it first"));
     }
@@ -437,7 +473,7 @@ fn run_work(w: &mut SkinWork, shared: &SkinShared) -> Result<Option<HealTracks>,
     // With the buffer's offset: an effect above may have grown it (see `to_layer`).
     let frame = |k: usize| -> Shown {
         let t = *w.times.get(k)?;
-        Some(crate::warp::input_frame(r, &ctx0.at(t), layer, w.effect_index).ok_or_else(|| format!("no frame at {:.3} s", t.seconds())))
+        Some(crate::camera_track::input_frame(r, &ctx0.at(t), layer, w.effect_index).ok_or_else(|| format!("no frame at {:.3} s", t.seconds())))
     };
     let cancelled = || shared.cancel.load(Ordering::Relaxed);
     let report = |step: u8, done: usize, step_t0: web_time::Instant| {
@@ -784,16 +820,42 @@ impl Session {
     /// [`stop_skin`](Self::stop_skin) as the user's Cancel: its instance is then left alone by
     /// [`settle_skin`](Self::settle_skin) until work on it is asked for again.
     pub fn cancel_skin(&mut self) -> bool {
-        if let Some((target, key)) = self.skin.job.as_ref().filter(|j| !j.is_finished()).map(|j| ((j.comp, j.layer, j.effect), j.key.clone())) {
+        let job = self.skin.job.as_ref().map(|j| ((j.comp, j.layer, j.effect), j.key.clone()));
+        // (first: a job that ends meanwhile must not write its result)
+        let stopped = self.stop_skin();
+        if let Some((target, key)) = job.filter(|_| stopped) {
+            // An edit made while it ran has queued it anew with other frames: Cancel means those too.
+            self.skin.pending.retain(|x| *x != target);
+            // (with the job's models while none are loaded: the same ones may come back)
+            if let Some(l) = self.project.comp(target.0).and_then(|c| c.layer(target.1)) {
+                let frames = frames_key::analysis_key(&self.project, target.0, l, target.2) + &cut_at(&self.project, target.0, l);
+                self.skin.stop_for(target, full_key(frames, &models_part(&key)));
+            }
             self.skin.stop_for(target, key);
         }
-        self.stop_skin()
+        stopped
+    }
+
+    /// The Spots Key instance `target` has now.
+    fn skin_key(&self, target: (ItemId, LayerId, Uid)) -> Option<String> {
+        let layer = self.project.comp(target.0).and_then(|c| c.layer(target.1))?;
+        spots_key(&self.project, target.0, layer, target.2)
+    }
+
+    /// Whether the user cancelled work on `target` as it is now (or it failed).
+    fn skin_stopped(&self, target: (ItemId, LayerId, Uid)) -> bool {
+        self.skin.stopped.iter().any(|(t, _)| *t == target)
+            && self.skin_key(target).is_some_and(|key| self.skin.stopped.iter().any(|(t, k)| *t == target && *k == key))
     }
 
     /// Start analysing Skin Retouch `effect` on `layer`. `wait`: block until done (wasm32 always
     /// does). Returns the number of frames. The instance that is already being analysed returns
     /// its job's frames.
     pub fn start_skin(&mut self, comp: ItemId, layer: LayerId, effect: Uid, wait: bool) -> Result<usize, String> {
+        // (asked for: also when it can only start later, from the queue, and whatever the job
+        // before it ended with)
+        self.poll_skin_job();
+        self.skin.stopped.retain(|(t, _)| *t != (comp, layer, effect));
         self.start_skin_job(comp, layer, effect, wait, false, true)
     }
 
@@ -811,7 +873,6 @@ impl Session {
     /// whether a job was started.
     pub fn follow_skin_spots(&mut self, comp: ItemId, layer: LayerId, effect: Uid, wait: bool) -> Result<bool, String> {
         let target = (comp, layer, effect);
-        self.skin.stopped.retain(|(t, _)| *t != target);
         if wait {
             self.wait_skin_job();
             self.ensure_skin_models(true)?;
@@ -820,6 +881,7 @@ impl Session {
             }
         }
         self.poll_skin_job();
+        self.skin.stopped.retain(|(t, _)| *t != target);
         if self.is_skin_analyzing() || self.skin.job.is_some() {
             if !self.skin.retrack.contains(&target) {
                 self.skin.retrack.push(target);
@@ -902,7 +964,7 @@ impl Session {
                 let Some(fx) = l.effects() else { continue };
                 for g in fx.groups().filter(|g| is_skin(g)) {
                     let Some(key) = spots_key(&project, *cid, l, g.uid) else { continue };
-                    let of_these_frames = |g: &PropGroup| !str_of(g, SPOTS).is_empty() && str_of(g, SPOTS_KEY) == key;
+                    let of_these_frames = |g: &PropGroup| holds_analysis(c, l, g, &key);
                     let choices = choices_of(g);
                     let own = of_these_frames(g);
                     let mine = if own { skin_retouch::heal_tracks_of(str_of(g, SPOTS)) } else { None };
@@ -924,7 +986,12 @@ impl Session {
         }
         self.amend_skin(&takes);
         for (target, analysed, key, startable) in found {
-            if !startable || self.skin.stopped.iter().any(|(t, k)| *t == target && *k == key) {
+            let stopped = self.skin.stopped.iter().any(|(t, k)| *t == target && *k == key);
+            if stopped && left.is_some() {
+                // (another state of the history may have queued its spots just now)
+                self.skin.retrack.retain(|x| *x != target);
+            }
+            if !startable || stopped {
                 continue;
             }
             // (the job that runs on it writes what it finds, and queues the spots it was not
@@ -957,7 +1024,8 @@ impl Session {
             if (j.comp, j.layer, j.effect) != target {
                 return Err("a Skin Retouch analysis is already running".into());
             }
-            if reuse || !j.track_only {
+            // (a cancelled job makes nothing: it is waited out below and a new one started)
+            if (reuse || !j.track_only) && !j.shared.cancel.load(Ordering::Relaxed) {
                 // A full analysis of the instance runs already: it is what was asked for.
                 j.asked |= asked && !j.track_only;
                 let n = j.frames;
@@ -994,7 +1062,6 @@ impl Session {
         }
         let key = spots_key(&project, comp, l, effect).ok_or(SKIN_NEEDS_MODELS)?;
         self.skin.pending.retain(|x| *x != target);
-        self.skin.stopped.retain(|(t, _)| *t != target);
         // Whatever this job is, it follows every hand-made spot the instance has now.
         self.skin.retrack.retain(|x| *x != target);
         if l.switches.adjustment {
@@ -1088,7 +1155,7 @@ impl Session {
         r.cache = Some(&self.layer_cache);
         let ctx = EvalCtx::new(&project, comp, c, t);
         let ctx = EvalCtx { expr: self.expr.as_deref(), ..ctx };
-        let (img, off) = crate::warp::input_frame(&r, &ctx, l, index).ok_or_else(|| format!("the layer has no frame at {:.3} s", t.seconds()))?;
+        let (img, off) = crate::camera_track::input_frame(&r, &ctx, l, index).ok_or_else(|| format!("the layer has no frame at {:.3} s", t.seconds()))?;
         let linear = effectcraft_render::color::Pipe::of(&project.settings).linear;
         let Some((_, look)) = skin_retouch::look(&img, linear) else {
             return Err(if skin_retouch::models().1.is_none() { unusable(&img) } else { "no face was found on this frame: try another frame".into() });
@@ -1190,7 +1257,7 @@ impl Session {
                 let choices = g.map(choices_of).unwrap_or_default();
                 let fit = fitted(&tracks, &choices);
                 let text = fit.encode();
-                let has = g.filter(|g| !str_of(g, SPOTS).is_empty() && str_of(g, SPOTS_KEY) == job.key);
+                let has = g.filter(|g| project.comp(cid).zip(layer).is_some_and(|(c, l)| holds_analysis(c, l, g, &job.key)));
                 let more = match has {
                     Some(g) => {
                         let (all, one_more) = follows(&choices, &fit, skin_retouch::heal_tracks_of(str_of(g, SPOTS)).as_deref());
@@ -1328,7 +1395,7 @@ impl Session {
                 }
                 self.skin.pending.remove(i);
                 // (analysed meanwhile: by the job that ran, or taken over at an undo)
-                if !analysis_current(&self.project, (c, l, e)) && self.start_skin_job(c, l, e, false, false, false).is_ok() {
+                if !self.skin_stopped((c, l, e)) && !analysis_current(&self.project, (c, l, e)) && self.start_skin_job(c, l, e, false, false, false).is_ok() {
                     return true;
                 }
             }

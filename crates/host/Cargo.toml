@@ -23,13 +23,15 @@ serde_json = { workspace = true }
 # WebAssembly effect plug-ins run in wasmi on native builds.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 effectcraft-plugin = { workspace = true, features = ["wasm"] }
-getrandom = "0.3"
 # External effect helpers: separate processes, so their native code can't take the app down.
 effectcraft-helper-host = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+# Mux and encode the movies of the Dolby Vision tests.
+craft-media = { workspace = true }
+craft-video = { workspace = true, features = ["apv-encode"] }
 effectcraft-psd = { workspace = true }
 effectcraft-svg = { workspace = true }
 effectcraft-pdf = { workspace = true }

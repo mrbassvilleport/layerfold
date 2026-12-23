@@ -313,7 +313,7 @@ fn spots_found_on_a_grown_buffer_heal_the_same_layer_pixel() {
     // What the job's tracker sees: the input buffer, and the dot in its pixels.
     let r = effectcraft_render::Renderer::new(&s.project, &*s.footage, RenderOpts::default());
     let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, &comp, times[0]);
-    let (img, off) = crate::warp::input_frame(&r, &ctx, &layer, 2).unwrap();
+    let (img, off) = crate::camera_track::input_frame(&r, &ctx, &layer, 2).unwrap();
     assert!(off[0] >= 1.0 && off[1] >= 1.0 && img.width > 96, "the buffer is grown: {off:?} {}", img.width);
     let mut places = vec![None; times.len()];
     places[0] = Some([(40.0 + off[0]) as f32, (52.0 + off[1]) as f32, 7.0, 1.0]);
@@ -607,7 +607,7 @@ fn history_moves_keep_spots_followed_and_add_no_step() {
     assert_eq!((s.history.undo.len(), s.history.redo.len(), last_step(&s)), (steps - 1, 1, Some("Add Blemish")));
     let st = status(&mut s, clip, fx);
     assert_eq!((st["manual"].as_u64(), st["untracked"].as_u64(), st["queued"].as_bool()), (Some(1), Some(0), Some(false)), "{st}");
-    let before_edit = crate::history::state_id(&s.project);
+    let before_edit = s.current_state_id();
     assert!(s.redo());
     idle(&mut s);
     assert_eq!((s.history.undo.len(), s.history.redo.len()), (steps, 0));
@@ -1043,6 +1043,111 @@ fn a_failed_or_cancelled_analysis_does_not_start_again_by_itself() {
     }
 }
 
+/// Analyze right after Cancel makes an analysis, also while the cancelled worker still winds down.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn analyze_right_after_cancel_starts_again() {
+    let _slot = hold_skin_slot();
+    // Slow enough that the worker is inside the model when it is cancelled.
+    fake(1000, false);
+    let (mut s, clip, fx) = clip_with_skin();
+    s.execute_checked("skin.analyze", json!({"layer": clip.0})).unwrap();
+    while s.skin_progress().is_some_and(|p| p.done == 0 && !p.finished) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    s.execute_checked("skin.cancel", json!({})).unwrap();
+    fake(0, false);
+    assert!(s.is_skin_analyzing(), "the worker has not ended yet");
+    s.execute_checked("skin.analyze", json!({"layer": clip.0, "wait": true})).unwrap();
+    assert_eq!(status(&mut s, clip, fx)["analyzed"], true);
+}
+
+/// Cancel also takes back the analysis an edit queued while the job ran, and one that undo and redo
+/// bring back.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancel_takes_back_what_an_edit_queued_meanwhile() {
+    let _slot = hold_skin_slot();
+    fake(30, false);
+    let (mut s, clip, fx) = clip_with_skin();
+    let full = s.active_comp().unwrap().layer(clip).unwrap().out_point.seconds();
+    s.execute_checked("comp.settings", json!({"duration": full / 2.0})).unwrap();
+    s.execute_checked("skin.analyze", json!({"layer": clip.0, "effect": fx, "wait": true})).unwrap();
+    s.execute_checked("skin.analyze", json!({"layer": clip.0, "effect": fx})).unwrap();
+    s.execute_checked("comp.settings", json!({"duration": full})).unwrap();
+    s.poll_skin(false);
+    assert!(s.is_skin_analyzing() && !s.skin.pending.is_empty(), "the edit queued the other frames");
+    s.execute_checked("skin.cancel", json!({})).unwrap();
+    wait_done(&mut s);
+    idle(&mut s);
+    assert_eq!(status(&mut s, clip, fx)["analyzed"], false, "nothing started by itself after Cancel");
+    // Through the state of before the edit and back, with no poll between.
+    assert!(s.undo() && s.redo());
+    idle(&mut s);
+    assert_eq!(status(&mut s, clip, fx)["analyzed"], false, "nor after an undo and a redo");
+    // An analysis that starts by itself for other frames doesn't make the cancelled one wanted.
+    s.execute_checked("comp.settings", json!({"duration": full * 0.75})).unwrap();
+    settle(&mut s);
+    assert_eq!(status(&mut s, clip, fx)["analyzed"], true, "other frames");
+    assert!(s.undo());
+    idle(&mut s);
+    assert_eq!(status(&mut s, clip, fx)["analyzed"], false, "nor by way of other frames");
+    s.execute_checked("skin.analyze", json!({"layer": clip.0, "effect": fx, "wait": true})).unwrap();
+    assert_eq!(status(&mut s, clip, fx)["analyzed"], true);
+}
+
+/// A clip that goes on past its composition's end is analysed up to that end only: making the
+/// composition longer shows frames the analysis has not seen.
+#[test]
+fn a_longer_composition_makes_a_cut_clip_stale() {
+    let _slot = hold_skin_slot();
+    fake(0, false);
+    let (mut s, clip, fx) = clip_with_skin();
+    let full = s.active_comp().unwrap().layer(clip).unwrap().out_point.seconds();
+    s.execute_checked("comp.settings", json!({"duration": full / 2.0})).unwrap();
+    s.execute_checked("layer.select", json!({"layers": [clip.0]})).unwrap();
+    assert!(s.active_comp().unwrap().layer(clip).unwrap().out_point > s.active_comp().unwrap().duration, "the clip goes on past the end");
+    s.execute_checked("skin.analyze", json!({"layer": clip.0, "wait": true})).unwrap();
+    assert_eq!(status(&mut s, clip, fx)["analyzed"], true);
+    s.execute_checked("comp.settings", json!({"duration": full})).unwrap();
+    assert_eq!(status(&mut s, clip, fx)["analyzed"], false, "the second half was never looked at");
+    s.execute_checked("skin.analyze", json!({"layer": clip.0, "wait": true})).unwrap();
+    assert_eq!(status(&mut s, clip, fx)["analyzed"], true);
+    // Past the clip's own end the composition's length means nothing to it.
+    s.execute_checked("comp.settings", json!({"duration": full * 2.0})).unwrap();
+    assert_eq!(status(&mut s, clip, fx)["analyzed"], true);
+
+    // A key saved by an earlier version doesn't say where the composition cut the clip.
+    s.execute_checked("comp.settings", json!({"duration": full / 2.0})).unwrap();
+    s.execute_checked("skin.analyze", json!({"layer": clip.0, "effect": fx, "wait": true})).unwrap();
+    let key = param(&s, clip, fx, "spotsKey");
+    let (head, rest) = key.split_once('@').expect("the cut is in the key");
+    let old = format!("{head}{}", &rest[rest.find(':').unwrap()..]);
+    let cid = s.state.active_comp.unwrap();
+    let p = Arc::make_mut(&mut s.project);
+    let g = p.comp_mut(cid).unwrap().layer_mut(clip).unwrap().props.find_group_mut(fx).unwrap();
+    g.get_mut("spotsKey").unwrap().value = KV::Str(old);
+    s.execute_checked("comp.settings", json!({"duration": full})).unwrap();
+    assert_eq!(status(&mut s, clip, fx)["analyzed"], false, "an old analysis of the first half only");
+
+    // The same made longer by the earlier version (the look-over at opening is an edit too).
+    s.execute_checked("skin.analyze", json!({"layer": clip.0, "effect": fx, "wait": true})).unwrap();
+    let mut half = HealTracks::decode(&param(&s, clip, fx, "spots")).unwrap();
+    let full_frames = half.frames;
+    half.frames /= 2;
+    let p = Arc::make_mut(&mut s.project);
+    let g = p.comp_mut(cid).unwrap().layer_mut(clip).unwrap().props.find_group_mut(fx).unwrap();
+    g.get_mut("spots").unwrap().value = KV::Str(half.encode());
+    s.execute_checked("prop.set", json!({"layer": clip.0, "path": "effects/#1/strength", "value": 20})).unwrap();
+    assert_eq!(status(&mut s, clip, fx)["analyzed"], false, "of fewer frames than the layer has");
+    // Undo shows it again: an analysis of all the frames takes its place by itself.
+    assert!(s.undo());
+    assert_eq!(HealTracks::decode(&param(&s, clip, fx, "spots")).unwrap().frames, half.frames);
+    settle(&mut s);
+    assert_eq!(status(&mut s, clip, fx)["analyzed"], true);
+    assert_eq!(HealTracks::decode(&param(&s, clip, fx, "spots")).unwrap().frames, full_frames);
+}
+
 /// A failure or a start that cannot be made mutes the instance only for the frames and models
 /// it was for: other models, or other frames, and it is looked after again by itself.
 #[test]
@@ -1140,10 +1245,10 @@ fn branches_of_a_state_stay_reachable_when_an_analysis_is_written_into_it() {
     // A line that is left behind: an add (its job runs on), undone, then another edit.
     let r = s.execute_checked("skin.spot.add", json!({"layer": clip.0, "u": 500, "v": 400})).unwrap();
     assert_eq!(r["started"], true, "{r}");
-    let add = crate::history::state_id(&s.project);
+    let add = s.current_state_id();
     assert!(s.undo());
     s.execute_checked("prop.set", json!({"layer": clip.0, "path": "effects/#1/strength", "value": 30})).unwrap();
-    let set = crate::history::state_id(&s.project);
+    let set = s.current_state_id();
     assert!(s.undo());
     let tree = |s: &mut Session| {
         let h = s.execute_checked("edit.history.list", json!({})).unwrap();

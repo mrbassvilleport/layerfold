@@ -4,16 +4,19 @@
 //! (an HTTP request line from a browser's cross-origin `fetch`, a stray `nc`, binary junk) gets
 //! one error reply and the connection is closed, so nothing after it is executed. Lines are
 //! bounded ([`MAX_LINE`]) and so is the number of open connections ([`MAX_CONNECTIONS`]); junk
-//! never reaches the UI thread. A connection first proves it belongs to this user with the token
-//! saved in the config directory (`auth`). See `docs/control-protocol.md`.
+//! never reaches the UI thread. Every connection must first prove it holds the launch's control
+//! token (#2122, [`authenticate`]): the shared handshake of the agents channel, the token kept in
+//! `control/<port>.token` in the settings folder (`effectcraft_automation::control_token`). See
+//! `docs/control-protocol.md`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use craft_automation::security::{AUTH_DEADLINE, AUTH_METHOD, AuthStep, CHALLENGE_METHOD, ServerHandshake};
 use effectcraft_ui_egui::ControlRequest;
 use serde_json::{Value, json};
 
@@ -22,31 +25,35 @@ use serde_json::{Value, json};
 pub const MAX_LINE: usize = 4 * 1024 * 1024;
 /// Connections served at once; further ones get an error line and are closed.
 pub const MAX_CONNECTIONS: usize = 16;
-/// How long a new connection has to send the token. Without a limit, silent connections would hold
-/// every slot and lock the real client out.
-const AUTH_DEADLINE: Duration = Duration::from_secs(10);
+/// Longest line read before a connection has authenticated: the handshake's requests are a few
+/// hundred bytes, so a client that hasn't shown the token can't make the app buffer megabytes.
+const AUTH_LINE: usize = 64 * 1024;
 
-pub fn start(port: u16, ctx: egui::Context) -> Receiver<ControlRequest> {
-    let (tx, rx) = channel::<ControlRequest>();
-    let listener = match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(l) => l,
+/// Binds `127.0.0.1:port`, before the launch's token is published: a launch that can't have the
+/// port must leave the token of the one that has it alone.
+pub fn bind(port: u16) -> Option<TcpListener> {
+    match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => Some(l),
         Err(e) => {
             log::error!("control server failed to bind 127.0.0.1:{port}: {e}");
-            return rx;
+            None
         }
-    };
-    // Written only once the port is ours, so a second app can't replace the first one's token.
-    let Some(token) = effectcraft_host::create_control_token(port) else {
-        log::error!("control server not started: cannot save its token");
-        return rx;
-    };
-    log::info!("control server listening on 127.0.0.1:{port}");
-    std::thread::spawn(move || accept_loop(listener, tx, ctx, &token, AUTH_DEADLINE));
+    }
+}
+
+/// Serves `listener` ([`bind`]) to clients that prove they hold `token`.
+pub fn start(listener: TcpListener, ctx: egui::Context, token: String) -> Receiver<ControlRequest> {
+    let (tx, rx) = channel::<ControlRequest>();
+    if let Ok(addr) = listener.local_addr() {
+        log::info!("control server listening on {addr}");
+    }
+    std::thread::spawn(move || accept_loop(listener, tx, ctx, token));
     rx
 }
 
-fn accept_loop(listener: TcpListener, tx: Sender<ControlRequest>, ctx: egui::Context, token: &str, deadline: Duration) {
+fn accept_loop(listener: TcpListener, tx: Sender<ControlRequest>, ctx: egui::Context, token: String) {
     let open = Arc::new(AtomicUsize::new(0));
+    let token = Arc::new(token);
     for mut stream in listener.incoming().flatten() {
         if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
             open.fetch_sub(1, Ordering::SeqCst);
@@ -56,55 +63,30 @@ fn accept_loop(listener: TcpListener, tx: Sender<ControlRequest>, ctx: egui::Con
         let tx = tx.clone();
         let ctx = ctx.clone();
         let open = Arc::clone(&open);
-        let token = token.to_string();
+        let token = Arc::clone(&token);
         std::thread::spawn(move || {
-            serve(stream, &tx, &ctx, &token, deadline);
+            serve(stream, &tx, &ctx, &token);
             open.fetch_sub(1, Ordering::SeqCst);
         });
     }
 }
 
-/// The socket, readable only until the deadline while `proved` is false. The time left is set again
-/// before every read, so sending a byte at a time can't extend it.
-///
-/// It borrows the connection instead of holding a `try_clone`: on Windows a duplicated socket is
-/// inheritable, so every child process started meanwhile (an export, the crash reporter) would keep
-/// the connection open after the server closes it, and reset it when the child exits.
-struct PreAuthRead<'a> {
-    stream: &'a TcpStream,
-    started: Instant,
-    deadline: Duration,
-    proved: &'a AtomicBool,
-}
-
-impl Read for PreAuthRead<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let timeout = if self.proved.load(Ordering::SeqCst) {
-            None
-        } else {
-            let left = self.deadline.saturating_sub(self.started.elapsed());
-            if left.is_zero() {
-                return Err(std::io::ErrorKind::TimedOut.into());
-            }
-            Some(left)
-        };
-        self.stream.set_read_timeout(timeout)?;
-        (&*self.stream).read(buf)
+fn serve(stream: TcpStream, tx: &Sender<ControlRequest>, ctx: &egui::Context, token: &str) {
+    let mut reader = BufReader::new(SignInDeadline::new(&stream, AUTH_DEADLINE));
+    if !authenticate(&mut reader, &stream, token) {
+        return;
     }
-}
-
-/// Every byte is compared, so the time taken doesn't tell how much of a guess was right.
-fn same_token(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
-}
-
-fn serve(stream: TcpStream, tx: &Sender<ControlRequest>, ctx: &egui::Context, token: &str, deadline: Duration) {
-    let proved = AtomicBool::new(false);
-    let read = PreAuthRead { stream: &stream, started: Instant::now(), deadline, proved: &proved };
-    serve_lines(read, &stream, Some((token, &proved)), |method, params| {
+    serve_lines(reader, &stream, |method, params| {
+        // The connection is signed in; signing in again changes nothing.
+        if method == AUTH_METHOD || method == CHALLENGE_METHOD {
+            return Some(json!({"ok": false, "error": "already authenticated"}));
+        }
         let (req, rrx) = ControlRequest::new(method, params);
         let abandoned = req.abandoned.clone();
-        tx.send(req).ok()?;
+        if tx.send(req).is_err() {
+            log::debug!("control server: the app no longer takes requests");
+            return None;
+        }
         ctx.request_repaint();
         Some(rrx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| {
             // Nobody waits for it any more: the UI doesn't run it if it hasn't begun (#3328).
@@ -112,6 +94,90 @@ fn serve(stream: TcpStream, tx: &Sender<ControlRequest>, ctx: &egui::Context, to
             json!({"ok": false, "error": "timeout"})
         }))
     });
+}
+
+/// A connection's reads, which fail once its sign-in deadline has passed: checked before every
+/// read of the socket, so a client trickling a line without its end can't hold the connection
+/// past it either. Signed in, reads have no time limit, as before.
+///
+/// It borrows the connection instead of holding a `try_clone`: on Windows a duplicated socket is
+/// inheritable, so every child process started meanwhile (an export, the crash reporter) would keep
+/// the connection open after the server closes it, and reset it when the child exits.
+struct SignInDeadline<'a> {
+    stream: &'a TcpStream,
+    until: Option<std::time::Instant>,
+}
+
+impl<'a> SignInDeadline<'a> {
+    fn new(stream: &'a TcpStream, deadline: Duration) -> Self {
+        Self { stream, until: Some(std::time::Instant::now() + deadline) }
+    }
+
+    /// What is left of the deadline (`None` once signed in); zero once it has passed.
+    fn left(&self) -> Option<Duration> {
+        self.until.map(|until| until.saturating_duration_since(std::time::Instant::now()))
+    }
+
+    /// Whether the deadline hasn't passed yet.
+    fn in_time(&self) -> bool {
+        self.left().is_none_or(|left| !left.is_zero())
+    }
+
+    fn signed_in(&mut self) -> std::io::Result<()> {
+        self.until = None;
+        self.stream.set_read_timeout(None)
+    }
+}
+
+impl Read for SignInDeadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(until) = self.until {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "not signed in in time"));
+            }
+            self.stream.set_read_timeout(Some(left))?;
+        }
+        self.stream.read(buf)
+    }
+}
+
+/// Runs the handshake (`craft_automation::security::ServerHandshake`: `auth {token}`, or
+/// `auth.challenge` then `auth {proof}`) until the client has proven it holds `token`; `false`
+/// when it didn't before the reader's deadline ([`SignInDeadline`]), however much it sent
+/// meanwhile, or sent anything else first. Nothing it sends before then reaches the app, and the
+/// connection then has no idle limit, as before (an agent's bridge may wait long between calls).
+fn authenticate(reader: &mut BufReader<SignInDeadline<'_>>, mut out: &TcpStream, token: &str) -> bool {
+    let mut handshake = ServerHandshake::new();
+    let mut buf = Vec::new();
+    loop {
+        // Not UTF-8: not a sign-in, and decoding it lossily would only make the reply longer.
+        let line = match read_bounded_line(reader, &mut buf, AUTH_LINE) {
+            Ok(true) => match String::from_utf8(std::mem::take(&mut buf)) {
+                Ok(line) => line,
+                Err(_) => return false,
+            },
+            Ok(false) | Err(_) => return false,
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (reply, step) = handshake.reply(&line, token);
+        // The reply is bounded by the deadline too: a client that doesn't read it can't hold the
+        // connection by filling the send buffer.
+        let left = reader.get_ref().left().unwrap_or_default();
+        if left.is_zero() || out.set_write_timeout(Some(left)).is_err() || writeln!(out, "{reply}").and_then(|()| out.flush()).is_err() {
+            return false;
+        }
+        match step {
+            // A sign-in that arrived after the deadline doesn't count.
+            AuthStep::Authenticated => {
+                return reader.get_ref().in_time() && reader.get_mut().signed_in().is_ok() && out.set_write_timeout(None).is_ok();
+            }
+            AuthStep::Challenged => {}
+            AuthStep::Rejected => return false,
+        }
+    }
 }
 
 /// One parsed line.
@@ -173,13 +239,10 @@ fn read_bounded_line(reader: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -
 
 /// Serve requests from `read`, answering on `out`, until the peer closes, sends something that is
 /// not a request, or `handle` returns `None` (app gone). `handle` gets `(method, params)` and
-/// returns the reply object (the request's `id` is added here). With `auth` (the token, and a flag
-/// set once it was sent), the first request must be `auth` with that token; anything else is refused
-/// and the connection closed.
-fn serve_lines<R: Read, W: Write>(read: R, mut out: W, auth: Option<(&str, &AtomicBool)>, mut handle: impl FnMut(String, Value) -> Option<Value>) {
+/// returns the reply object (the request's `id` is added here).
+fn serve_lines<R: Read, W: Write>(read: R, mut out: W, mut handle: impl FnMut(String, Value) -> Option<Value>) {
     let mut reader = BufReader::new(read);
     let mut buf = Vec::new();
-    let mut authenticated = auth.is_none();
     loop {
         let reject = match read_bounded_line(&mut reader, &mut buf, MAX_LINE) {
             Ok(false) => return,
@@ -187,19 +250,6 @@ fn serve_lines<R: Read, W: Write>(read: R, mut out: W, auth: Option<(&str, &Atom
             Ok(true) => match parse_line(&buf) {
                 Line::Blank => continue,
                 Line::Reject(e) => e,
-                Line::Request { id, method, params } if !authenticated => {
-                    let right =
-                        auth.filter(|(token, _)| method == "auth" && params.get("token").and_then(Value::as_str).is_some_and(|sent| same_token(token, sent)));
-                    if let Some((_, proved)) = right {
-                        authenticated = true;
-                        proved.store(true, Ordering::SeqCst);
-                        if writeln!(out, "{}", json!({"id": id, "ok": true, "result": null})).and_then(|()| out.flush()).is_err() {
-                            return;
-                        }
-                        continue;
-                    }
-                    "the first request must be `auth` with the token from the config directory; closing the connection".to_string()
-                }
                 Line::Request { id, method, params } => {
                     let Some(mut r) = handle(method, params) else { return };
                     if let Some(o) = r.as_object_mut() {
@@ -224,45 +274,12 @@ mod tests {
     fn run(input: &[u8]) -> (Vec<Value>, Vec<String>) {
         let mut out = Vec::new();
         let mut calls = Vec::new();
-        serve_lines(input, &mut out, None, |m, _p| {
+        serve_lines(input, &mut out, |m, _p| {
             calls.push(m);
             Some(json!({"ok": true, "result": null}))
         });
         let replies = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect();
         (replies, calls)
-    }
-
-    fn run_with_token(input: &[u8]) -> (Vec<Value>, Vec<String>) {
-        let mut out = Vec::new();
-        let mut calls = Vec::new();
-        let proved = AtomicBool::new(false);
-        serve_lines(input, &mut out, Some(("secret", &proved)), |m, _p| {
-            calls.push(m);
-            Some(json!({"ok": true, "result": null}))
-        });
-        let replies = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect();
-        (replies, calls)
-    }
-
-    #[test]
-    fn nothing_runs_before_the_token() {
-        for input in [
-            &b"{\"method\":\"engine.execute\"}\n{\"method\":\"auth\",\"params\":{\"token\":\"secret\"}}\n{\"method\":\"a\"}\n"[..],
-            b"{\"method\":\"auth\",\"params\":{\"token\":\"wrong\"}}\n{\"method\":\"a\"}\n",
-            b"{\"method\":\"auth\"}\n{\"method\":\"a\"}\n",
-        ] {
-            let (r, calls) = run_with_token(input);
-            assert!(calls.is_empty(), "{calls:?}");
-            assert_eq!(r.len(), 1);
-            assert_eq!(r[0]["ok"], false);
-        }
-    }
-
-    #[test]
-    fn the_token_opens_the_connection() {
-        let (r, calls) = run_with_token(b"{\"id\":1,\"method\":\"auth\",\"params\":{\"token\":\"secret\"}}\n{\"id\":2,\"method\":\"a\"}\n");
-        assert_eq!(calls, ["a"]);
-        assert_eq!((r[0]["id"].clone(), r[0]["ok"].clone(), r[1]["id"].clone()), (json!(1), json!(true), json!(2)));
     }
 
     #[test]
@@ -340,7 +357,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            serve_lines(&s, &s, None, |_, _| Some(json!({"ok": true})));
+            serve_lines(&s, &s, |_, _| Some(json!({"ok": true})));
         });
         let mut c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -354,12 +371,119 @@ mod tests {
         assert!(lines[1].contains("closing the connection"));
     }
 
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// A server with [`TOKEN`] on a free port, whose UI answers every request with its method.
+    fn app_with_token() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = channel::<ControlRequest>();
+        std::thread::spawn(move || accept_loop(listener, tx, egui::Context::default(), TOKEN.into()));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ran = seen.clone();
+        std::thread::spawn(move || {
+            for req in rx {
+                ran.lock().unwrap().push(req.method.clone());
+                let _ = req.reply.send(json!({"ok": true, "result": req.method}));
+            }
+        });
+        (addr, seen)
+    }
+
+    fn lines(addr: &str, input: &str) -> Vec<Value> {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.write_all(input.as_bytes()).unwrap();
+        c.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut text = String::new();
+        let _ = c.read_to_string(&mut text);
+        text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    /// #2122: nothing runs for a client that hasn't shown the launch's token.
+    #[test]
+    fn a_request_without_the_token_does_not_run() {
+        let (addr, seen) = app_with_token();
+        for first in [
+            r#"{"id":1,"method":"engine.execute","params":{"command":"file.new"}}"#.to_string(),
+            format!(r#"{{"id":1,"method":"auth","params":{{"token":"{}"}}}}"#, "f".repeat(64)),
+        ] {
+            let r = lines(
+                &addr,
+                &format!(
+                    "{first}
+{{\"id\":2,\"method\":\"ui.inspect\"}}
+"
+                ),
+            );
+            assert_eq!(r.len(), 1, "one refusal, then the connection closes: {r:?}");
+            assert_eq!(r[0]["ok"], false, "{r:?}");
+        }
+        assert!(seen.lock().unwrap().is_empty(), "a request ran without the token: {:?}", seen.lock().unwrap());
+    }
+
+    #[test]
+    fn the_token_lets_requests_through_and_signing_in_again_changes_nothing() {
+        let (addr, seen) = app_with_token();
+        let auth = format!(r#"{{"id":"a","method":"auth","params":{{"token":"{TOKEN}"}}}}"#);
+        let r = lines(
+            &addr,
+            &format!(
+                "{auth}
+{{\"id\":2,\"method\":\"ui.inspect\"}}
+{auth}
+"
+            ),
+        );
+        assert_eq!(r[0]["result"]["authenticated"], true, "{r:?}");
+        assert_eq!((r[1]["id"].clone(), r[1]["result"].clone()), (json!(2), json!("ui.inspect")), "{r:?}");
+        assert_eq!(r[2]["error"], "already authenticated", "{r:?}");
+        assert_eq!(*seen.lock().unwrap(), ["ui.inspect"]);
+    }
+
+    /// The CLI's client signs in with the challenge, so the token never crosses the wire; with
+    /// the wrong token it learns the app can't prove it holds it, and sends nothing.
+    #[test]
+    fn the_bridge_client_signs_in_with_the_challenge() {
+        use effectcraft_automation::{BridgeClient, SignIn};
+        let (addr, seen) = app_with_token();
+        let mut client = BridgeClient::new(&addr, SignIn::Token(TOKEN.into())).unwrap();
+        assert_eq!(client.call("ui.inspect", json!({})).unwrap(), json!("ui.inspect"));
+        let mut wrong = BridgeClient::new(&addr, SignIn::Token("e".repeat(64))).unwrap();
+        let e = wrong.call("engine.commands", json!({})).unwrap_err().to_string();
+        assert!(e.contains("could not prove it holds"), "{e}");
+        assert_eq!(*seen.lock().unwrap(), ["ui.inspect"]);
+    }
+
+    /// A client that never signs in loses its connection at the deadline, however it trickles:
+    /// blank lines, or one line a byte at a time without its end.
+    #[test]
+    fn a_client_that_does_not_sign_in_in_time_is_dropped() {
+        for trickle in [&b"\n"[..], b"{"] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(SignInDeadline::new(&s, Duration::from_millis(300)));
+                authenticate(&mut reader, &s, TOKEN)
+            });
+            let mut c = TcpStream::connect(addr).unwrap();
+            let started = std::time::Instant::now();
+            while !server.is_finished() && started.elapsed() < Duration::from_secs(5) {
+                let _ = c.write_all(trickle);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!server.join().unwrap(), "the client was let in without the token");
+            assert!(started.elapsed() < Duration::from_secs(5), "the deadline didn't hold for {trickle:?}");
+        }
+    }
+
     #[test]
     fn extra_connections_are_refused() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, _rx) = channel::<ControlRequest>();
-        std::thread::spawn(move || accept_loop(listener, tx, egui::Context::default(), "secret", AUTH_DEADLINE));
+        std::thread::spawn(move || accept_loop(listener, tx, egui::Context::default(), TOKEN.into()));
         // Idle connections are accepted in order and held open.
         let held: Vec<TcpStream> = (0..16).map(|_| TcpStream::connect(addr).unwrap()).collect();
         let mut extra = TcpStream::connect(addr).unwrap();
@@ -368,66 +492,5 @@ mod tests {
         BufReader::new(&mut extra).read_line(&mut line).unwrap();
         assert!(line.contains("too many control connections"), "{line}");
         drop(held);
-    }
-
-    #[test]
-    fn silent_and_dripping_connections_lose_their_slot_at_the_deadline() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, _rx) = channel::<ControlRequest>();
-        std::thread::spawn(move || accept_loop(listener, tx, egui::Context::default(), "secret", Duration::from_millis(300)));
-        let mut held: Vec<TcpStream> = (0..MAX_CONNECTIONS).map(|_| TcpStream::connect(addr).unwrap()).collect();
-        // Sending a byte at a time must not extend the deadline.
-        for _ in 0..12 {
-            let _ = held[0].write_all(b"{");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        for c in &mut held {
-            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let mut rest = Vec::new();
-            // EOF, or a reset when the server closes with bytes unread; only a timeout means it stayed open.
-            if let Err(e) = c.read_to_end(&mut rest) {
-                assert!(!matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock), "{e}");
-            }
-        }
-        // The slots are free again, so the real client gets in.
-        std::thread::sleep(Duration::from_millis(100));
-        let mut client = TcpStream::connect(addr).unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        client.write_all(b"{\"id\":1,\"method\":\"auth\",\"params\":{\"token\":\"secret\"}}\n").unwrap();
-        let mut line = String::new();
-        BufReader::new(&mut client).read_line(&mut line).unwrap();
-        assert!(line.contains("\"ok\":true"), "{line}");
-    }
-
-    #[test]
-    fn a_connection_with_the_token_outlives_the_deadline() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (s, _) = listener.accept().unwrap();
-            let proved = AtomicBool::new(false);
-            let read = PreAuthRead { stream: &s, started: Instant::now(), deadline: Duration::from_millis(200), proved: &proved };
-            serve_lines(read, &s, Some(("secret", &proved)), |_, _| Some(json!({"ok": true})));
-        });
-        let mut c = TcpStream::connect(addr).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        c.write_all(b"{\"id\":1,\"method\":\"auth\",\"params\":{\"token\":\"secret\"}}\n").unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        c.write_all(b"{\"id\":2,\"method\":\"x\"}\n").unwrap();
-        c.shutdown(std::net::Shutdown::Write).unwrap();
-        let mut text = String::new();
-        c.read_to_string(&mut text).unwrap();
-        server.join().unwrap();
-        assert_eq!(text.lines().count(), 2, "{text}");
-        assert!(text.lines().nth(1).unwrap().contains("\"id\":2"), "{text}");
-    }
-
-    #[test]
-    fn tokens_match_only_when_identical() {
-        assert!(same_token("abc", "abc"));
-        assert!(!same_token("abc", "abd"));
-        assert!(!same_token("abc", "ab"));
-        assert!(!same_token("", "a"));
     }
 }

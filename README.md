@@ -11,7 +11,7 @@
 
 ## What it adds
 
-Layerfold is EffectCraft 0.26.0 with changes to how the timeline works. Compositions, the 309 effects (all but Skin
+Layerfold is EffectCraft 0.27.0 with changes to how the timeline works. Compositions, the 309 effects (all but Skin
 Retouch), 3D, expressions and export come from EffectCraft. The animations below come from the program
 itself, with only cursors, captions and the before/after line added on top. [CHANGES.md](CHANGES.md) has the full list.
 

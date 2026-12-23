@@ -28,7 +28,7 @@ $toolchain = Get-Content -LiteralPath (Join-Path $editorRoot 'rust-toolchain.tom
 $version = [regex]::Match($toolchain, '(?m)^channel = "([0-9.]+)"')
 $sysrootLib = Join-Path $editorRoot ".tools/rustup/toolchains/$($version.Groups[1].Value)-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained"
 Report 'Windows import library' (Test-Path -LiteralPath (Join-Path $sysrootLib 'libshlwapi.a')) 'shlwapi (required by the upstream UI)'
-Report 'Windows import library' (Test-Path -LiteralPath (Join-Path $sysrootLib 'libpropsys.a')) 'propsys (required by winsafe in the upstream UI)'
+Report 'Windows import library' ((Test-Path -LiteralPath (Join-Path $sysrootLib 'libpropsys.a')) -and (Test-Path -LiteralPath (Join-Path $sysrootLib 'libmscms.a'))) 'propsys (required by winsafe in the upstream UI) and mscms (display color profiles)'
 Report 'Debug-build manifest' (Test-Path -LiteralPath (Join-Path $sysrootLib 'layerfold-comctl6.o')) 'Common Controls 6 for debug programs and tests'
 & (Join-Path $PSScriptRoot 'cargo.ps1') --version
 Report 'Cargo' ($LASTEXITCODE -eq 0) 'Pinned project toolchain'

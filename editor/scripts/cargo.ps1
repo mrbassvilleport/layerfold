@@ -59,7 +59,7 @@ try {
     }
     $nativeManifest = Get-Content -LiteralPath (Join-Path $editorRoot 'native-tools.json') -Raw | ConvertFrom-Json
     $resourceCompiler = Join-Path $editorRoot ".tools/$($nativeManifest.directory)/bin/x86_64-w64-mingw32-windres.exe"
-    $importLibraries = @('libshlwapi.a', 'libpropsys.a', 'layerfold-comctl6.o' | ForEach-Object { Join-Path (Split-Path -Parent $llvmBin) "lib/self-contained/$_" })
+    $importLibraries = @('libshlwapi.a', 'libpropsys.a', 'libmscms.a', 'layerfold-comctl6.o' | ForEach-Object { Join-Path (Split-Path -Parent $llvmBin) "lib/self-contained/$_" })
     if (-not (Test-Path -LiteralPath $resourceCompiler) -or ($importLibraries | Where-Object { -not (Test-Path -LiteralPath $_) })) {
         throw 'Windows build support is missing. Run editor/scripts/setup.ps1.'
     }

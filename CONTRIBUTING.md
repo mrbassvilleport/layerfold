@@ -32,6 +32,14 @@ cargo test --workspace
 cargo xtask ci                           # the full check (dev-profile checks and tests); `--affected` scopes it to the crates you changed
 ```
 
+`cargo xtask ci` runs the tests with `cargo nextest` when it is installed: version 0.9.150 or newer
+(`cargo install cargo-nextest --locked --version 0.9.150`). Without it the tests run with `cargo test`:
+no `gpu` group, no retry profile, and `--shard` errors.
+
+A pull request titled `fix(`, `fix:` or `fix!:`, or labelled `bug`, runs red-check in CI: "not proven"
+fails the gate, and a maintainer can add `red-check-exempt`
+([docs/testing.md](docs/testing.md#a-bug-fixs-test-fails-without-the-fix)).
+
 The default `dev` profile keeps debug info to line tables: builds are fast and panics/backtraces
 still name the file and line, but a debugger cannot show local variables. For an interactive
 debugger session use the `dev-full` profile, which is the same build with full debug info:
@@ -60,15 +68,15 @@ An older MinGW earlier on `PATH` can break the build: CodeBlocks' GCC 8.1 fails 
 
 Rust's bundled LLD and self-contained libraries don't include every import library EffectCraft
 needs, so on their own they stop with `unable to find library` for `-lshlwapi`, `-lktmw32`,
-`-lpropsys` and `-lversion` ([#1886](https://github.com/storytold/effectcraft/issues/1886)). To
-link that way, copy those four from mingw-w64 into a folder of its own and add that folder to the
+`-lpropsys`, `-lmscms` and `-lversion` ([#1886](https://github.com/storytold/effectcraft/issues/1886)). To
+link that way, copy those five from mingw-w64 into a folder of its own and add that folder to the
 search path in your own Cargo config (`%USERPROFILE%\.cargo\config.toml`). Don't add all of
 mingw-w64's `lib` folder: its C runtime clashes with Rust's bundled one
 (`undefined symbol: DllEntryPoint`).
 
 ```powershell
 New-Item -ItemType Directory -Force C:\gnu-import-libs
-foreach ($lib in "shlwapi", "ktmw32", "propsys", "version") {
+foreach ($lib in "shlwapi", "ktmw32", "propsys", "mscms", "version") {
     Copy-Item "C:\msys64\mingw64\lib\lib$lib.a" C:\gnu-import-libs\
 }
 ```
