@@ -74,7 +74,14 @@ fn record(off: [f32; 2], edge: Option<f32>) -> Option<FrameRecord> {
 
 fn tracks(n: usize, place: impl Fn(usize) -> [f32; 2]) -> HealTracks {
     let places: Vec<Option<[f32; 4]>> = (0..n).map(|i| Some([place(i)[0], place(i)[1], R, 1.0])).collect();
-    HealTracks { start: 0.0, frame_duration: 1.0 / 30.0, size: [W as u32, H as u32], frames: n, spots: vec![HealSpot::from_dense(0, &places)] }
+    HealTracks {
+        faces: Default::default(),
+        start: 0.0,
+        frame_duration: 1.0 / 30.0,
+        size: [W as u32, H as u32],
+        frames: n,
+        spots: vec![HealSpot::from_dense(0, &places)],
+    }
 }
 
 /// Both passes over a clip of `n` frames.
@@ -226,6 +233,7 @@ fn fits_round_trip_and_bad_ones_are_rejected() {
     let row = |k: usize| -> Vec<Option<[f32; 4]>> { (0..n).map(|i| Some([10.0 + i as f32, 20.0 + k as f32, 3.0, 1.0])).collect() };
     let spot = |k: usize, fit: Option<SpotFit>| HealSpot { fit, ..HealSpot::from_dense(k, &row(k)) };
     let t = HealTracks {
+        faces: Default::default(),
         start: 0.5,
         frame_duration: 0.04,
         size: [1080, 1920],

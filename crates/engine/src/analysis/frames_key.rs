@@ -36,6 +36,22 @@ pub(crate) mod legacy;
 /// The version of the text, its first word: a later change to what it writes bumps it.
 const VERSION: &str = "frames/1";
 
+/// A path with a drive letter as Windows itself writes it: a script or an agent imports
+/// `D:/a/b.mp4`, and opening the saved project writes the same file as `D:\a\b.mp4`.
+fn one_spelling(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.as_bytes().get(1) == Some(&b':') && path.contains('/') { path.replace('/', "\\").into() } else { path.into() }
+}
+
+/// Whether `p` is a Skin Retouch's Faces parameter as an instance without it behaves.
+fn no_faces_chosen(kind: &GroupKind, p: &Property) -> bool {
+    use effectcraft_effects::skin_retouch::{FACES, ID};
+    matches!(kind, GroupKind::Effect { effect } if effect == ID)
+        && p.match_id == FACES
+        && matches!(&p.value, Value::Str(t) if t.is_empty())
+        && p.keys.is_empty()
+        && p.expr.is_none()
+}
+
 /// Property groups nest a few levels (effect ▸ group ▸ property); deeper trees are cut here.
 const MAX_DEPTH: usize = 32;
 
@@ -555,7 +571,7 @@ impl Text {
             mpeg_picture_clock,
         } = f;
         self.word("footage");
-        self.str("path", path);
+        self.str("path", &one_spelling(path));
         self.field(
             "kind",
             match kind {
@@ -891,6 +907,9 @@ impl Text {
         self.field("enabled", enabled);
         for c in children {
             match c {
+                // Skin Retouch's chosen faces, none chosen: projects saved by 0.27.0 and earlier have
+                // no such property, and opening one adds it. Nothing chosen draws the same.
+                Node::Prop(p) if no_faces_chosen(kind, p) => {}
                 Node::Prop(p) => self.property(p),
                 Node::Group(g) => self.group(g, depth + 1),
             }
@@ -1452,6 +1471,23 @@ mod tests {
             "a previous key matched frames an expression can make picture-clock"
         );
         assert!(!input_matches(&before, &s, &plain_input));
+    }
+
+    /// Opening a saved project rewrites the separators of a path an agent imported: the footage is
+    /// the same, and so are its analyses.
+    #[test]
+    fn a_path_is_the_same_with_either_separator() {
+        let key = |path: &str| {
+            let mut p = Project::default();
+            let f = Footage { path: path.into(), width: 16, height: 16, has_video: true, ..Default::default() };
+            let item = p.add_item("clip", effectcraft_color::Label::None, None, ItemKind::Footage(f));
+            let c = effectcraft_project::Comp::new(16, 16, effectcraft_time::FrameRate::FPS_25, effectcraft_time::Tick::from_seconds_f64(1.0));
+            let layer = effectcraft_project::build::layer(&mut p, &c, "layer", LayerSource::Footage { item }, (16, 16), None);
+            let comp = p.add_item("comp", effectcraft_color::Label::None, None, ItemKind::Comp(std::sync::Arc::new(c)));
+            input_key(&p, comp, &layer, 0)
+        };
+        assert_eq!(key("D:/clips/a.mp4"), key("D:\\clips\\a.mp4"));
+        assert_ne!(key("D:/clips/a.mp4"), key("D:/clips/b.mp4"));
     }
 
     /// Two copies of the same nested precomp side by side, each given the same media

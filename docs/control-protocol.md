@@ -181,7 +181,10 @@ place `{x, y, r, alpha}`. Both are null on a frame where the spot isn't followed
 counts the enabled spots as `healed` and `leftAlone`, and the kept ones as `kept` (`moles`: the
 followed moles). `skin.spot.set {index, enabled}` makes any spot healed or kept, also one left alone
 (a kept spot stays kept, and a mole healed stays healed, through later analyses). `skin.spot.add {..., keep?}` adds a hand-made spot, kept
-with `keep: true`: healed on the frame at `time` at once, then followed.
+with `keep: true`: healed on the frame at `time` at once, then followed. `skin.faces {layer?, effect?, time?}`
+lists the faces of a clip that shows several at once (`{x, y, height, chosen, seen}`), `skin.face.choose
+{layer?, effect?, time?, x, y, wait?}` makes the retouch work on the one at that layer pixel alone, and
+`skin.face.reset` goes back to every face; both analyse the clip again.
 
 ### Waiting for a render
 

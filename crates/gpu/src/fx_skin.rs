@@ -70,9 +70,11 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     let linear = ctx.env.working_linear;
     // Planned on the fetched frame's own grid, which the GPU works on below.
     let healing = skin_retouch::frame_healing(ctx, frame.offset, frame.scale);
-    let (analysis, heals) = skin_retouch::plan_frame(&frame.img, &healing, smoothing, linear);
-    let portrait = analysis.filter(|_| smoothing);
-    if portrait.is_none() && heals.is_empty() {
+    let (mut portraits, heals) = skin_retouch::plan_frame(&frame.img, &healing, smoothing, linear);
+    if !smoothing {
+        portraits.clear();
+    }
+    if portraits.is_empty() && heals.is_empty() {
         return Some(b);
     }
     let same_grid = frame.img.width == b.img.width
@@ -82,10 +84,8 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
         && (frame.offset[1] - b.offset[1]).abs() < 1e-6;
     let b = if same_grid { b } else { GBuf { img: e.g.upload_image(&frame.img)?, offset: frame.offset, scale: frame.scale } };
     let b = if heals.is_empty() { b } else { heal(e, b, &heals, linear)? };
-    match portrait {
-        Some(p) => smooth(e, b, &p, k, linear),
-        None => Some(b),
-    }
+    // (one after the other, as the CPU effect does with several faces)
+    portraits.iter().try_fold(b, |b, p| smooth(e, b, p, k, linear))
 }
 
 /// `skin_retouch::spots::apply_heal` of `b` by `heals` (planned on this grid). `None` for patches

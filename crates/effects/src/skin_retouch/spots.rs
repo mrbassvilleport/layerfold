@@ -149,6 +149,18 @@ use crate::util::smoothstep;
 pub const CLIP_ANALYSIS_VERSION: u32 = 7;
 /// Side of the UV grid, pixels.
 pub const UV_SIZE: usize = 1024;
+
+/// The `u` of a spot on the face of person `who` ([`HealTracks::faces`]): their layouts lie side by
+/// side, so marks at one place of two faces are two marks to the lists of choices.
+pub fn person_u(who: usize, u: f32) -> f32 {
+    (who * UV_SIZE) as f32 + u
+}
+
+/// The person and the place on their own layout of such a `u`.
+pub fn person_of(u: f32) -> (usize, f32) {
+    let who = (u.max(0.0) / UV_SIZE as f32) as usize;
+    (who, u - (who * UV_SIZE) as f32)
+}
 /// Points of the mesh the layout knows (the irises are not in it).
 pub const LAYOUT_POINTS: usize = 468;
 /// Spot scales, in face heights. Nothing wider than ~7 mm: a broad red patch is blush or a flush,
@@ -694,15 +706,21 @@ impl SpotCollector {
     /// A collector for a clip of `frames` frames on the layout `uv`; `sensitivity` 0..1 (how readily
     /// a candidate is healed by default; [`SENSITIVITY`] is the tuned one).
     pub fn new(uv: Arc<UvMap>, frames: usize, sensitivity: f32) -> SpotCollector {
+        SpotCollector::among(1, uv, frames, sensitivity)
+    }
+
+    /// [`new`](Self::new) for one of `people` of a clip: from three on they share the budgets of two.
+    pub fn among(people: usize, uv: Arc<UvMap>, frames: usize, sensitivity: f32) -> SpotCollector {
+        let part = |budget: usize| 2 * budget / people.max(2);
         let [x0, y0, x1, y1] = uv.bbox;
         let (bw, bh) = (x1 - x0, y1 - y0);
         let zone_full = uv.search_zone();
         let zone = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| zone_full.get(y * uv.size + x).copied().unwrap_or(false)).collect();
         let per_sample = (bw * bh * 4).max(1);
-        let most = (TEXTURE_BUDGET / per_sample).clamp(1, MAX_SAMPLES);
+        let most = (part(TEXTURE_BUDGET) / per_sample).clamp(1, MAX_SAMPLES);
         let step = frames.div_ceil(most).max(2);
         let skin_res =
-            ((RECORD_BUDGET / frames.max(1)).saturating_sub(RECORD_BASE_BYTES) as f64).sqrt().clamp(MIN_SKIN_RES as f64, selfie::SIZE as f64) as usize;
+            ((part(RECORD_BUDGET) / frames.max(1)).saturating_sub(RECORD_BASE_BYTES) as f64).sqrt().clamp(MIN_SKIN_RES as f64, selfie::SIZE as f64) as usize;
         let s = if sensitivity.is_finite() { sensitivity.clamp(0.0, 1.0) } else { SENSITIVITY };
         SpotCollector { uv, frames, step, thresh: 9.0 - 5.0 * s, zone, samples: Vec::new(), records: vec![None; frames], skin_res, size: [0, 0] }
     }

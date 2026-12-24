@@ -346,7 +346,7 @@ fn main() -> Res<()> {
                 HealSpot::from_dense(k, &places)
             })
             .collect();
-        (records, HealTracks { start: 0.0, frame_duration: 1.0 / d.fps, size: [d.w as u32, d.h as u32], frames: d.n, spots }, None)
+        (records, HealTracks { faces: Default::default(), start: 0.0, frame_duration: 1.0 / d.fps, size: [d.w as u32, d.h as u32], frames: d.n, spots }, None)
     };
     let indices: Vec<usize> = tracks.spots.iter().map(|s| s.index).collect();
     let t_pass3 = Instant::now();

@@ -42,7 +42,13 @@ Edit Spots shows a circle on every mark, and a click changes what happens to it:
 | Click on a circle | The mark is switched off or on. Nothing is calculated again, so you can compare |
 | Alt+click on a circle you added | The mark is deleted |
 | Alt+click on skin | That mark is protected: the retouch won't touch it |
+| Ctrl+click on a face | Only that person is retouched. Again on the same face: everybody |
 | Esc | Done |
+
+In a clip that shows several people, every one of them is retouched, except someone small in the
+background. Edit Spots outlines the faces: solid ones are retouched, dashed ones are not. To retouch one
+person alone, hold Ctrl and click their face; do it again to go back to everybody. The clip is analysed
+again each time.
 
 A solid circle is healed, a dashed one is left alone. When you click on skin, the frame you are looking at
 changes first and the rest of the clip follows in the background. Your choices are saved in the project,
@@ -76,8 +82,13 @@ flowchart TB
 
 ## What it can't do yet
 
-- One face per frame. With two people in the picture it retouches the face it is surest of, and it may switch
-  between them from frame to frame.
+- Strength and Blemishes are the same for everybody. To give two people different amounts, put Skin Retouch
+  on the layer twice and choose one face in each. In an edited clip, choose again after every cut that
+  brings a new view.
+- It tells faces apart by where they are, not by who they are. This matters only when you chose one person:
+  after a cut, or when people cross, it can go on with the wrong one. Click the right face in that shot.
+- Until the analysis has finished, only one face of several is smoothed.
+- It retouches at most six people in a clip. Two faces that almost touch can be taken for one.
 - The analysis can take a pimple for a mole, or a mole for a pimple. A click in Edit Spots corrects it.
 - It heals marks on the face. The neck and the ears are skin to the smoothing, but marks there can't be chosen.
 - With the head turned far away the face mesh can be lost. The eyes and lips are then protected only by the

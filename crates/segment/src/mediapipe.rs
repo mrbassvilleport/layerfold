@@ -400,6 +400,47 @@ impl FaceLandmarker {
         Ok(None)
     }
 
+    /// Every face the detector sees in the whole frame whose mesh settles, besides those of `known`
+    /// (meshes found already, which are not looked for again).
+    pub fn find_others(&self, rgb: &[[f32; 3]], w: usize, h: usize, known: &[&[[f32; 3]]]) -> Result<Vec<Mesh>> {
+        let [_, whole] = Self::search_rois(w, h, [0.0, 0.0, w as f32, h as f32]);
+        let mut boxes: Vec<[f32; 4]> = known.iter().map(|m| bounds(&m.iter().map(|p| [p[0], p[1]]).collect::<Vec<_>>())).collect();
+        let mut out = vec![];
+        for d in self.detect(rgb, w, h, &whole)?.into_iter().take(2 * FIND_TRIES) {
+            // (a box's centre inside a known face: that face again)
+            if boxes.iter().any(|b| in_region(&d, *b)) {
+                continue;
+            }
+            if let Some(m) = self.mesh_settled(rgb, w, h, &roi_of(d.bbox, d.keypoints[0], d.keypoints[1]), self.thresholds.presence)? {
+                boxes.push(bounds(&m.face().points));
+                out.push(m);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The settled mesh nearest to `at` (frame pixels), of a face about `height` pixels high known
+    /// to be there; none whose centre is further away than half its height.
+    pub fn find_near(&self, rgb: &[[f32; 3]], w: usize, h: usize, at: [f32; 2], height: f32) -> Result<Option<Mesh>> {
+        if !(height.is_finite() && height > 4.0) {
+            return Ok(None);
+        }
+        let middle = |b: [f32; 4]| ((b[0] + b[2]) / 2.0 - at[0]).hypot((b[1] + b[3]) / 2.0 - at[1]);
+        let mut found = self.detect(rgb, w, h, &Roi { center: at, size: height * 2.0 * ROI_SCALE, angle: 0.0 })?;
+        found.retain(|d| middle(d.bbox) < 0.7 * height);
+        found.sort_by(|a, b| middle(a.bbox).total_cmp(&middle(b.bbox)));
+        // The place itself last: the detector misses faces the mesh model still reads.
+        let rois = found.iter().take(FIND_TRIES).map(|d| roi_of(d.bbox, d.keypoints[0], d.keypoints[1]));
+        for roi in rois.chain(std::iter::once(Roi { center: at, size: height * ROI_SCALE, angle: 0.0 })) {
+            if let Some(m) = self.mesh_settled(rgb, w, h, &roi, self.thresholds.presence)?
+                && middle(bounds(&m.face().points)) < 0.5 * height
+            {
+                return Ok(Some(m));
+            }
+        }
+        Ok(None)
+    }
+
     /// A guess for when [`find_settled`](Self::find_settled) finds nothing: the detector's best box
     /// around `region` whose mesh frames itself, whatever its presence score. Glasses with hair over
     /// the face bring that score to zero while the features are still in place. Not to be taken for a

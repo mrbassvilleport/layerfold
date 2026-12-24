@@ -18,6 +18,11 @@
 //! - elsewhere on the layer adds a spot there, on the frame shown (`skin.spot.add`): healed, or kept
 //!   with Alt held (`keep`).
 //!
+//! In a clip that shows several faces at once the retouched ones are outlined, those left alone with
+//! dashes. A click with Ctrl held on a face leaves only that one (`skin.face.choose`), the same on
+//! the only one goes back to every face (`skin.face.reset`). While one is chosen, a click on another
+//! face makes that the one.
+//!
 //! The chip at the viewer's top left says what a click at the pointer does (the circle highlighted)
 //! and how far the following of a new spot is; the list at the bottom left what every click does
 //! ([`legend`]). The mode
@@ -30,6 +35,8 @@
 //! viewer's layer → comp matrix, so layer transforms, the 3D view and effects that move the
 //! effect space are taken into account.
 
+use effectcraft_engine::effects::skin_retouch::FACES;
+use effectcraft_engine::effects::skin_retouch::faces::{self, Face, Scene};
 use effectcraft_engine::geom::Mat3;
 use effectcraft_engine::project::{GroupKind, Layer};
 use effectcraft_engine::render::EvalCtx;
@@ -59,6 +66,16 @@ const LEGEND: [(&str, &str); 7] = [
     ("Dashed circle", "switched off, left as it is"),
     ("Esc", "finish"),
 ];
+
+/// The list's first line where the frame shows several faces.
+const FACE_LEGEND: (&str, &str) = ("Ctrl+click a face", "retouch this face alone; again: every face");
+
+/// Why a click does nothing: Ctrl held where no face is known, no Ctrl on someone in the background.
+const NO_FACE: &str = "Ctrl+click chooses a face in a clip that shows several, once it is analyzed";
+const BACKGROUND: &str = "In the background, left as it is · Ctrl+click: retouch this face alone";
+
+/// The outline of a face around the middle of its mesh, in face heights.
+const OUTLINE: [f64; 2] = [0.42, 0.56];
 
 /// Points around a circle within which a click is the circle's.
 const SLACK: f32 = 2.0;
@@ -103,6 +120,10 @@ fn reason(left: &str) -> &'static str {
 struct Cache {
     key: Option<(u64, Tick, u64, u64, u64)>,
     spots: Vec<Spot>,
+    /// The people retouched in the frame, in a clip that shows several faces.
+    scenes: Vec<Scene>,
+    /// One of them was chosen by hand.
+    picked: bool,
 }
 
 /// What a click at the pointer does.
@@ -116,8 +137,14 @@ enum Click {
     Remove(usize),
     /// Alt on the analysis' own spot `index`: nothing to delete.
     Fixed(usize),
+    /// Work on the face at this layer pixel alone.
+    Face([f64; 2]),
+    /// Work on every face again.
+    Everyone,
     /// Off the layer: nothing.
     Outside,
+    /// Nothing, and why.
+    Nothing(&'static str),
 }
 
 impl Click {
@@ -125,7 +152,7 @@ impl Click {
     fn spot(self) -> Option<usize> {
         match self {
             Click::Switch(i, _) | Click::Remove(i) | Click::Fixed(i) => Some(i),
-            Click::Add(..) | Click::Outside => None,
+            Click::Add(..) | Click::Face(_) | Click::Everyone | Click::Outside | Click::Nothing(_) => None,
         }
     }
 }
@@ -219,7 +246,12 @@ pub fn viewer_hook(
     let key = (app.session.revision, ectx.time, ectx.comp_id.0, layer.id.0, uid);
     let mut cache: Cache = ctx.data(|d| d.get_temp(cid)).unwrap_or_default();
     if cache.key != Some(key) {
-        cache = Cache { key: Some(key), spots: placed(app, ectx.comp_id.0, layer.id.0, uid, ectx.time.seconds()) };
+        let spots = placed(app, ectx.comp_id.0, layer.id.0, uid, ectx.time.seconds());
+        let scenes: Vec<Scene> = app.session.skin_people((ectx.comp_id, layer.id, uid), ectx.time).into_iter().map(|(_, s)| s).collect();
+        let picks = layer.props.find_group(uid).and_then(|g| g.get(FACES)).map(|p| &p.value);
+        let picked = matches!(picks, Some(effectcraft_engine::keyframe::Value::Str(t)) if !t.is_empty());
+        let scenes = if !picked && scenes.iter().all(|s| s.others.is_empty()) { vec![] } else { scenes };
+        cache = Cache { key: Some(key), spots, scenes, picked };
     }
     let to_screen = |p: [f64; 2]| map.to_screen(fw::layer_to_comp(m, [p[0] + 0.5, p[1] + 0.5]));
     let circles: Vec<(Spot, Pos2, f32)> = cache
@@ -230,6 +262,8 @@ pub fn viewer_hook(
             (s.clone(), c, to_screen([s.at[0] + s.r, s.at[1]]).distance(c).max(SMALLEST))
         })
         .collect();
+    let (scenes, picked) = (cache.scenes.clone(), cache.picked);
+    let alone = faces::left_alone(&scenes);
     ctx.data_mut(|d| d.insert_temp(cid, cache));
 
     // Space and the tools other than Selection keep the viewer's clicks.
@@ -237,8 +271,18 @@ pub fn viewer_hook(
     // Drags too: a click that drifts must not move the layer under it.
     let resp = (!yields).then(|| ui.interact(map.area, egui::Id::unique(("viewer-skin-spots-area", uid)), Sense::click_and_drag()));
     let size = ectx.effect_bounds(layer).0;
-    let alt = ui.input(|i| i.modifiers.alt);
+    let (alt, ctrl) = ui.input(|i| (i.modifiers.alt, i.modifiers.command));
     let what = |pos: Pos2| -> Click {
+        let at = fw::comp_to_layer(m, map.to_comp(pos)).map(|p| [p[0] - 0.5, p[1] - 0.5]);
+        // (never a spot: a face not known here is no place to heal)
+        if ctrl {
+            return match at.and_then(|p| Some((p, face_at(&scenes, &alone, p)?))) {
+                Some((_, true)) if picked => Click::Everyone,
+                Some((p, _)) => Click::Face(p),
+                None if picked && scenes.is_empty() => Click::Everyone,
+                None => Click::Nothing(NO_FACE),
+            };
+        }
         // The circle nearest the pointer that holds it.
         let hit =
             circles.iter().filter(|(_, c, r)| c.distance(pos) <= r + SLACK).min_by(|a, b| a.1.distance(pos).total_cmp(&b.1.distance(pos))).map(|(s, _, _)| s);
@@ -246,16 +290,27 @@ pub fn viewer_hook(
             Some(s) if alt && s.manual => Click::Remove(s.index),
             Some(s) if alt => Click::Fixed(s.index),
             Some(s) => Click::Switch(s.index, !s.enabled),
-            None => match fw::comp_to_layer(m, map.to_comp(pos)) {
-                Some(p) if (0.0..=size[0]).contains(&p[0]) && (0.0..=size[1]).contains(&p[1]) => Click::Add([p[0] - 0.5, p[1] - 0.5], alt),
+            None => match at {
+                Some(p) if (0.0..=size[0]).contains(&(p[0] + 0.5)) && (0.0..=size[1]).contains(&(p[1] + 0.5)) => match face_at(&scenes, &alone, p) {
+                    Some(false) if picked => Click::Face(p),
+                    Some(false) => Click::Nothing(BACKGROUND),
+                    _ => Click::Add(p, alt),
+                },
                 _ => Click::Outside,
             },
         }
     };
     let hovered = resp.as_ref().and_then(egui::Response::hover_pos).map(|p| (p, what(p)));
 
-    // The circles: thin, with a dark edge so they read on light and dark skin alike.
+    // The faces, the ones worked on last.
     let t = app.tokens;
+    let to = match hovered {
+        Some((_, Click::Face(p))) => Some(p),
+        _ => None,
+    };
+    draw_faces(app, painter, uid, &scenes, &alone, to, &to_screen);
+
+    // The circles: thin, with a dark edge so they read on light and dark skin alike.
     for (s, c, r) in &circles {
         let hot = hovered.is_some_and(|(_, w)| w.spot() == Some(s.index));
         let colour = if !s.enabled {
@@ -305,6 +360,10 @@ pub fn viewer_hook(
             (false, true) if on.is_some_and(|s| s.mole) => tr("Kept: looks like a mole · Click: heal it"),
             (false, true) => tr("Switched off · Click: heal this mark"),
         },
+        Some(Click::Face(_)) if ctrl => tr("Ctrl+click: retouch this face alone"),
+        Some(Click::Face(_)) => tr("Another face, left as it is · Click: retouch this face instead"),
+        Some(Click::Everyone) => tr("Ctrl+click: retouch every face again"),
+        Some(Click::Nothing(why)) => tr(why),
         Some(Click::Outside) => tr("Click on the face to heal a place"),
         None => tr("Edit Spots: move the pointer over the face"),
     };
@@ -316,7 +375,7 @@ pub fn viewer_hook(
         crate::panels::crypto_pick::viewer_pan_and_secondary(app, &ctx, resp);
         match hovered.map(|(_, w)| w) {
             Some(Click::Add(..)) => ctx.set_cursor_icon(egui::CursorIcon::Crosshair),
-            Some(Click::Switch(..) | Click::Remove(_)) => ctx.set_cursor_icon(egui::CursorIcon::PointingHand),
+            Some(Click::Switch(..) | Click::Remove(_) | Click::Face(_) | Click::Everyone) => ctx.set_cursor_icon(egui::CursorIcon::PointingHand),
             _ => {}
         }
         if let Some((p, _)) = hovered {
@@ -331,7 +390,56 @@ pub fn viewer_hook(
     }
     let pointer = hovered.map(|(p, _)| p);
     let progress = following(app, layer.id, uid);
-    legend(app, painter, map, uid, pointer, &hint, progress.as_deref());
+    legend(app, painter, map, uid, pointer, &hint, progress.as_deref(), picked || !scenes.is_empty());
+}
+
+/// Outline the frame's faces: those left `alone` with dashes, the retouched ones solid (only where
+/// they are seen), the one a click at layer pixel `to` would choose bolder.
+fn draw_faces(
+    app: &mut EffectcraftApp,
+    painter: &egui::Painter,
+    uid: u64,
+    scenes: &[Scene],
+    alone: &[Face],
+    to: Option<[f64; 2]>,
+    to_screen: &dyn Fn([f64; 2]) -> Pos2,
+) {
+    let outline = |f: &Face| -> Vec<Pos2> {
+        let (x, y, h) = (f64::from(f.x), f64::from(f.y), f64::from(f.h));
+        let turn = |k: u32| f64::from(k) / 120.0 * std::f64::consts::TAU;
+        (0..=120).map(|k| to_screen([x + OUTLINE[0] * h * turn(k).cos(), y + OUTLINE[1] * h * turn(k).sin()])).collect()
+    };
+    let all = scenes.iter().map(|s| &s.chosen).chain(alone);
+    let target = to.and_then(|p| {
+        let far = |f: &Face| f.distance(p[0] as f32, p[1] as f32);
+        all.min_by(|a, b| far(a).total_cmp(&far(b)))
+    });
+    let extra = |f: &Face| if target == Some(f) { 1.0 } else { 0.0 };
+    for (i, f) in alone.iter().enumerate() {
+        let width = 1.5 + extra(f);
+        let pts = outline(f);
+        for stroke in [Stroke::new(width + 1.5, Color32::from_black_alpha(110)), Stroke::new(width, KEPT)] {
+            for seg in pts.windows(2).step_by(2) {
+                painter.line_segment([seg[0], seg[1]], stroke);
+            }
+        }
+        app.auto.add(&format!("viewer.skinSpots.{uid}.face.alone.{i}"), Rect::from_points(&pts), "face left alone");
+    }
+    for (i, s) in scenes.iter().enumerate().filter(|(_, s)| s.seen) {
+        let width = 1.5 + extra(&s.chosen);
+        let pts = outline(&s.chosen);
+        painter.line(pts.clone(), Stroke::new(width + 1.5, Color32::from_black_alpha(110)));
+        painter.line(pts.clone(), Stroke::new(width, app.tokens.accent));
+        app.auto.add(&format!("viewer.skinSpots.{uid}.face.{i}"), Rect::from_points(&pts), "retouched face");
+    }
+}
+
+/// Whether layer pixel `p` is on a face that is retouched (`Some(false)`: on one left `alone`;
+/// `None`: on no face).
+fn face_at(scenes: &[Scene], alone: &[Face], p: [f64; 2]) -> Option<bool> {
+    let far = |f: &Face| f.distance(p[0] as f32, p[1] as f32);
+    let near = scenes.iter().map(|s| (far(&s.chosen), true)).chain(alone.iter().map(|f| (far(f), false)));
+    near.min_by(|a, b| a.0.total_cmp(&b.0)).filter(|(d, _)| *d < 0.7).map(|(_, own)| own)
 }
 
 /// The command a click runs (`None`: nothing).
@@ -340,7 +448,9 @@ fn request(comp: u64, layer: u64, effect: u64, time: f64, what: Click) -> Option
         Click::Add(p, keep) => ("skin.spot.add", json!({"comp": comp, "layer": layer, "effect": effect, "time": time, "x": p[0], "y": p[1], "keep": keep})),
         Click::Switch(index, enabled) => ("skin.spot.set", json!({"comp": comp, "layer": layer, "effect": effect, "index": index, "enabled": enabled})),
         Click::Remove(index) => ("skin.spot.remove", json!({"comp": comp, "layer": layer, "effect": effect, "index": index})),
-        Click::Fixed(_) | Click::Outside => return None,
+        Click::Face(p) => ("skin.face.choose", json!({"comp": comp, "layer": layer, "effect": effect, "time": time, "x": p[0], "y": p[1]})),
+        Click::Everyone => ("skin.face.reset", json!({"comp": comp, "layer": layer, "effect": effect})),
+        Click::Fixed(_) | Click::Outside | Click::Nothing(_) => return None,
     })
 }
 
@@ -356,6 +466,8 @@ fn click(app: &mut EffectcraftApp, ctx: &egui::Context, comp: u64, layer: u64, e
             };
             app.say(ctx, msg);
         }
+        Ok(_) if id == "skin.face.choose" => app.say(ctx, tr("Only this face is retouched now: the clip is analyzed again").to_string()),
+        Ok(_) if id == "skin.face.reset" => app.say(ctx, tr("Every face is retouched again: the clip is analyzed again").to_string()),
         Ok(_) => {}
         Err(e) => app.say(ctx, crate::panels::crypto_pick::shown_error(&e)),
     }
@@ -375,7 +487,9 @@ fn following(app: &EffectcraftApp, layer: effectcraft_engine::project::LayerId, 
 
 /// The chip at the viewer's top left (what a click at the pointer does, how far the following is)
 /// and at its bottom left, where a face seldom is, what every click does ([`LEGEND`]). The list
-/// folds away under the pointer, so it hides no place that is to be clicked.
+/// folds away under the pointer, so it hides no place that is to be clicked. `several`: the
+/// frame shows several faces.
+#[allow(clippy::too_many_arguments)]
 fn legend(
     app: &mut EffectcraftApp,
     painter: &egui::Painter,
@@ -384,6 +498,7 @@ fn legend(
     pointer: Option<Pos2>,
     hint: &str,
     progress: Option<&str>,
+    several: bool,
 ) {
     let t = app.tokens;
     let max = (map.area.width() - 44.0).clamp(40.0, 560.0);
@@ -401,9 +516,10 @@ fn legend(
     for (i, g) in head.into_iter().enumerate() {
         painter.galley(pos2(top.min.x + 12.0, top.min.y + 6.0 + i as f32 * row), g, t.text);
     }
-    let keys: Vec<_> = LEGEND.iter().map(|(k, _)| line(tr(k), t.text, max)).collect();
+    let lines: Vec<(&str, &str)> = several.then_some(FACE_LEGEND).into_iter().chain(LEGEND).collect();
+    let keys: Vec<_> = lines.iter().map(|(k, _)| line(tr(k), t.text, max)).collect();
     let column = keys.iter().map(|g| g.size().x).fold(0.0, f32::max) + 14.0;
-    let rows: Vec<_> = keys.into_iter().zip(LEGEND).map(|(k, (_, what))| (k, line(tr(what), t.text_dim, (max - column).max(20.0)))).collect();
+    let rows: Vec<_> = keys.into_iter().zip(lines).map(|(k, (_, what))| (k, line(tr(what), t.text_dim, (max - column).max(20.0)))).collect();
     let s = size(rows.len(), column + rows.iter().map(|(_, w)| w.size().x).fold(0.0, f32::max));
     let r = Rect::from_min_size(pos2(map.area.min.x + 10.0, map.area.max.y - 10.0 - s.y), s);
     let open = r.min.y > top.max.y && !pointer.is_some_and(|p| r.contains(p));

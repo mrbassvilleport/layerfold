@@ -271,7 +271,7 @@ fn spots_are_healed_at_the_comp_frame_they_were_analysed_at() {
         let mut places = vec![None; times.len()];
         places[k] = Some([48.0, 48.0, 7.0, 1.0]);
         let spot = healed(HealSpot::from_dense(0, &places), 4.0, times.len());
-        let tracks = HealTracks { start: t0, frame_duration: step, size: [96, 96], frames: times.len(), spots: vec![spot] };
+        let tracks = HealTracks { faces: Default::default(), start: t0, frame_duration: step, size: [96, 96], frames: times.len(), spots: vec![spot] };
         let key = crate::skin_spots::spots_key(&s.project, cid, &layer, fx).unwrap();
         s.edit("tracks", None, |p, _| {
             let g = p.comp_mut(cid).unwrap().layer_mut(l).unwrap().props.find_group_mut(fx).unwrap();
@@ -318,7 +318,7 @@ fn spots_found_on_a_grown_buffer_heal_the_same_layer_pixel() {
     let mut places = vec![None; times.len()];
     places[0] = Some([(40.0 + off[0]) as f32, (52.0 + off[1]) as f32, 7.0, 1.0]);
     let spot = healed(HealSpot::from_dense(0, &places), 4.0, times.len());
-    let seen = HealTracks { start: t0, frame_duration: step, size: [img.width, img.height], frames: times.len(), spots: vec![spot] };
+    let seen = HealTracks { faces: Default::default(), start: t0, frame_duration: step, size: [img.width, img.height], frames: times.len(), spots: vec![spot] };
     let tracks = crate::skin_spots::to_layer(seen, &vec![off; times.len()], [96.0, 96.0]);
     assert_eq!(tracks.size, [96, 96]);
     let p = tracks.at(0)[0];
@@ -1366,16 +1366,16 @@ fn a_project_put_back_from_a_checkpoint_gets_what_it_lost() {
     idle(&mut s);
 }
 
-/// The face layout is `UV_SIZE` pixels wide: a place beyond it is refused by the command and left
-/// out when read from a project.
+/// The face layout is `UV_SIZE` pixels wide, one for each person of the clip: a place beyond them is
+/// refused by the command, and one no clip could have is left out when read from a project.
 #[test]
 fn places_off_the_face_layout_are_refused_and_dropped() {
     let _slot = hold_skin_slot();
     fake(0, false);
     let (mut s, clip, fx) = clip_with_skin();
     s.skin.pending.clear();
-    let edge = spots::UV_SIZE as f64;
-    for (u, v) in [(3000.0, 400.0), (400.0, edge + 1.0)] {
+    let edge = spots::UV_SIZE as f64 - 1.0;
+    for (u, v) in [(3000.0, 400.0), (400.0, edge + 2.0)] {
         let e = s.execute("skin.spot.add", json!({"layer": clip.0, "u": u, "v": v})).unwrap_err().to_string();
         assert!(e.contains("not a place"), "{u}, {v}: {e}");
     }
@@ -1384,7 +1384,7 @@ fn places_off_the_face_layout_are_refused_and_dropped() {
     let cid = s.active_comp_id().unwrap();
     s.edit("hand-edited", None, |p, _| {
         let g = p.comp_mut(cid).unwrap().layer_mut(clip).unwrap().props.find_group_mut(fx).unwrap();
-        g.get_mut(SPOTS_MANUAL).unwrap().value = KV::Str("3000,400,5;500,4000,5;500,400,5".into());
+        g.get_mut(SPOTS_MANUAL).unwrap().value = KV::Str("9000,400,5;500,4000,5;500,400,5".into());
         Ok(())
     })
     .unwrap();
@@ -1485,6 +1485,7 @@ fn status_indices_are_those_of_the_spot_list() {
     let layer = s.active_comp().unwrap().layer(clip).unwrap().clone();
     let places = vec![Some([40.0, 30.0, 6.0, 1.0]); 25];
     let tracks = HealTracks {
+        faces: Default::default(),
         start: 0.0,
         frame_duration: 0.04,
         size: [W, H],
@@ -1583,6 +1584,7 @@ impl Dot {
         let places = vec![Some([48.0, 48.0, 7.0, 1.0]); self.times.len()];
         let spot = HealSpot { keep, ..HealSpot::from_dense(0, &places).on_face(false, uv) };
         let tracks = HealTracks {
+            faces: Default::default(),
             start: self.t0,
             frame_duration: self.step,
             size: [96, 96],
@@ -1780,6 +1782,17 @@ fn marked_skin(f: u32) -> effectcraft_raster::Image {
 /// mesh the frames are drawn with, and the job is the one an add starts on it (step 6).
 #[test]
 fn a_job_stores_a_fit_that_heals_the_mark_and_nothing_else() {
+    heals_the_mark(false);
+}
+
+/// The same on the second of two people: the spot is followed on their face (its `u` lies on their
+/// layout, beside the first person's), while the first one's has none.
+#[test]
+fn a_spot_is_followed_on_the_face_of_its_person() {
+    heals_the_mark(true);
+}
+
+fn heals_the_mark(second: bool) {
     let _slot = hold_skin_slot();
     fake(0, false);
     let (mut s, clip, solid) = setup(marked_skin);
@@ -1804,10 +1817,38 @@ fn a_job_stores_a_fit_that_heals_the_mark_and_nothing_else() {
         })
         .collect();
     let pass1 = ClipSpots { candidates: vec![], records, uv: uv.clone(), size: [W as usize, H as usize] };
-    s.skin.kept.as_mut().expect("pass 1 is kept").set_clip(pass1);
+    let mut passes = vec![pass1];
+    if second {
+        use skin_retouch::faces::{ClipFaces, Face, Scene};
+        let first = Face { x: 20.0, y: 20.0, h: 20.0 };
+        let mine = |f: u32| {
+            let [x, y] = face_at(f, [512.0, 512.0]);
+            Face { x: x as f32, y: y as f32, h: (FACE * uv.height()) as f32 }
+        };
+        let of = |on: bool| ClipFaces {
+            frames: (0..n)
+                .map(|f| {
+                    let (chosen, other) = if on { (mine(f), first) } else { (first, mine(f)) };
+                    Some(Scene { chosen, seen: true, others: vec![other] })
+                })
+                .collect(),
+        };
+        let cid = s.active_comp_id().unwrap();
+        s.edit("people", None, |p, _| {
+            let v = &mut p.comp_mut(cid).unwrap().layer_mut(clip).unwrap().props.find_group_mut(fx).unwrap().get_mut(SPOTS).unwrap().value;
+            let KV::Str(text) = v else { panic!("no text") };
+            let t = HealTracks::decode(text).unwrap();
+            *text = HealTracks { faces: vec![of(false), of(true)], ..t }.encode();
+            Ok(())
+        })
+        .unwrap();
+        passes.insert(0, ClipSpots { candidates: vec![], records: vec![None; n as usize], uv: uv.clone(), size: [W as usize, H as usize] });
+    }
+    s.skin.kept.as_mut().expect("pass 1 is kept").set_clip(passes);
     // A radius of 4 frame pixels.
     let c = cheek();
-    let r = s.execute_checked("skin.spot.add", json!({"layer": clip.0, "u": c[0], "v": c[1], "r": 4.0 / FACE, "wait": true})).unwrap();
+    let u = spots::person_u(usize::from(second), c[0] as f32);
+    let r = s.execute_checked("skin.spot.add", json!({"layer": clip.0, "u": u, "v": c[1], "r": 4.0 / FACE, "wait": true})).unwrap();
     assert!(toast(&s, "followed your spot through 25 frame(s)") && toast(&s, "1 to heal"), "{:?}", s.events);
     assert_eq!((r["status"]["healed"].as_u64(), r["status"]["leftAlone"].as_u64()), (Some(1), Some(0)), "{r}");
     let stored = HealTracks::decode(&param(&s, clip, fx, SPOTS)).unwrap();
@@ -1845,4 +1886,81 @@ fn a_job_stores_a_fit_that_heals_the_mark_and_nothing_else() {
         }
         assert!(changed > 20, "frame {f}: {changed} pixels");
     }
+}
+
+/// Another choice of face is another analysis: it clears the stored one and queues a new one, an
+/// undo brings the earlier one back, and forgetting the choice asks for the first one again.
+#[test]
+fn the_chosen_face_is_part_of_what_the_analysis_is_of() {
+    let _slot = hold_skin_slot();
+    fake(0, false);
+    let (mut s, clip, fx) = clip_with_skin();
+    s.execute_checked("skin.analyze", json!({"layer": clip.0, "wait": true})).unwrap();
+    let first = (param(&s, clip, fx, SPOTS), param(&s, clip, fx, SPOTS_KEY));
+    // (the fake networks see no face to choose)
+    let e = s.execute("skin.face.choose", json!({"layer": clip.0, "time": 0.2, "x": 40, "y": 40})).unwrap_err().to_string();
+    assert!(e.contains("no face was found at this place"), "{e}");
+    let r = s.execute_checked("skin.faces", json!({"layer": clip.0})).unwrap();
+    assert_eq!((r["faces"].as_array().map(Vec::len), r["picks"].as_u64()), (Some(0), Some(0)), "{r}");
+    assert_eq!(s.execute_checked("skin.face.reset", json!({"layer": clip.0})).unwrap()["changed"], false);
+
+    s.execute_checked("prop.set", json!({"layer": clip.0, "path": "effects/#1/faces", "value": "0.2,40,40,30"})).unwrap();
+    let st = status(&mut s, clip, fx);
+    assert_eq!((st["analyzed"].as_bool(), st["pending"].as_bool()), (Some(false), Some(true)), "{st}");
+    s.execute_checked("skin.analyze", json!({"layer": clip.0, "wait": true})).unwrap();
+    assert!(param(&s, clip, fx, SPOTS_KEY).contains("&0.2,40,40,30:"), "{}", param(&s, clip, fx, SPOTS_KEY));
+    assert!(s.undo());
+    assert_eq!((param(&s, clip, fx, SPOTS), param(&s, clip, fx, SPOTS_KEY)), first);
+    assert!(s.redo());
+    assert_eq!(s.execute_checked("skin.face.reset", json!({"layer": clip.0, "wait": true})).unwrap()["status"]["analyzed"], true);
+    assert_eq!(param(&s, clip, fx, SPOTS_KEY), first.1);
+}
+
+/// A project saved before the Faces parameter gets it, empty, when it is opened: the analyses below
+/// that Skin Retouch stay valid, until a face is chosen.
+#[test]
+fn an_empty_choice_of_faces_does_not_change_the_analyses_below_it() {
+    let _slot = hold_skin_slot();
+    fake(0, false);
+    let (mut s, clip, upper) = clip_with_skin();
+    let lower = s.execute("effect.apply", json!({"effect": skin_retouch::ID})).unwrap()["effects"][0].as_u64().unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let key = |p: &effectcraft_project::Project| crate::skin_spots::spots_key(p, cid, p.comp(cid).unwrap().layer(clip).unwrap(), lower).unwrap();
+    let now = key(&s.project);
+    let mut old = (*s.project).clone();
+    let g = old.comp_mut(cid).unwrap().layer_mut(clip).unwrap().props.find_group_mut(upper).unwrap();
+    let n = g.children.len();
+    g.children.retain(|c| !matches!(c, effectcraft_project::Node::Prop(p) if p.match_id == skin_retouch::FACES));
+    assert_eq!(g.children.len(), n - 1);
+    assert_eq!(key(&old), now);
+    s.execute_checked("prop.set", json!({"layer": clip.0, "path": "effects/#1/faces", "value": "0.2,40,40,30"})).unwrap();
+    assert_ne!(key(&s.project), now);
+}
+
+/// `wait` ends with the analysis asked for: a job of the same instance that a new choice made stale
+/// is stopped, another instance's is waited out.
+#[test]
+fn waiting_for_an_analysis_gets_it_whatever_job_runs() {
+    let _slot = hold_skin_slot();
+    fake(5, false);
+    let (mut s, clip, upper) = clip_with_skin();
+    let lower = s.execute("effect.apply", json!({"effect": skin_retouch::ID})).unwrap()["effects"][0].as_u64().unwrap();
+    let analyze = |s: &mut Session, fx: Uid, wait: bool| s.execute_checked("skin.analyze", json!({"layer": clip.0, "effect": fx, "wait": wait})).unwrap();
+    analyze(&mut s, upper, false);
+    assert!(s.is_skin_analyzing());
+    s.execute_checked("prop.set", json!({"layer": clip.0, "path": "effects/#1/faces", "value": "0.2,40,40,30"})).unwrap();
+    let r = analyze(&mut s, upper, true);
+    assert_eq!(r["status"]["analyzed"], true, "{r}");
+    assert!(param(&s, clip, upper, SPOTS_KEY).contains("&0.2,40,40,30:"));
+
+    analyze(&mut s, lower, false);
+    assert!(s.is_skin_analyzing());
+    // Without `wait` another instance's job is not disturbed.
+    let e = s.execute("skin.analyze", json!({"layer": clip.0, "effect": upper})).unwrap_err().to_string();
+    assert!(e.contains("already running"), "{e}");
+    let r = s.execute_checked("skin.face.reset", json!({"layer": clip.0, "effect": upper, "wait": true})).unwrap();
+    assert_eq!(r["status"]["analyzed"], true, "{r}");
+    let r = analyze(&mut s, lower, true);
+    assert_eq!(r["status"]["analyzed"], true, "{r}");
+    assert_eq!(status(&mut s, clip, upper)["analyzed"], true);
 }

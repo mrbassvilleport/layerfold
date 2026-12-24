@@ -810,7 +810,14 @@ impl Tracker {
             spots.push(HealSpot { keep, ..HealSpot::from_dense(i, &places).on_face(false, uv) });
         }
         let frame_duration = if frame_duration.is_finite() && frame_duration > 0.0 { frame_duration } else { 1.0 / self.fps };
-        HealTracks { start: if start.is_finite() { start } else { 0.0 }, frame_duration, size: self.size.map(|v| v as u32), frames: n, spots }
+        HealTracks {
+            start: if start.is_finite() { start } else { 0.0 },
+            frame_duration,
+            size: self.size.map(|v| v as u32),
+            frames: n,
+            spots,
+            faces: Default::default(),
+        }
     }
 }
 

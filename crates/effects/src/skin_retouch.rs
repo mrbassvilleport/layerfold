@@ -79,7 +79,7 @@
 //! [`frame_at`](spots::HealTracks::frame_at) the layer time. The spots the choices leave on
 //! ([`spots::SpotChoices::enabled`]) whose fit heals that frame (the clip analysis's pass 3: an
 //! exact place, the skin's local change `m`, an amount; a spot left alone or not fitted heals in no
-//! frame) become patches ([`spots::HealTracks::patches`]; at most [`spots::MAX_PLACES`]), mapped
+//! frame) become patches ([`spots::HealTracks::patches`]; at most [`spots::MAX_PLACES`] a person), mapped
 //! from the analysed frame to the buffer: `k = buffer scale · layer size / analysed size` per axis,
 //! `x' = (x + 0.5)·k + offset − 0.5`, `m' = diag(kx, ky)·m`; nothing is patched when the analysed
 //! frame's aspect differs from the layer's by more than two pixels. Each patch's amount is the fit's
@@ -120,6 +120,7 @@ use rayon::prelude::*;
 use crate::analysis_cache::AnalysisCache;
 use crate::util::{premul, smoothstep, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, Params, num, p, slider};
+use faces::{Face, Scene};
 use spots::{Heal, HealTracks, KeepPlace, Patch};
 
 /// The model types [`set_models`] takes, for callers that install (or, in tests, fake) them
@@ -140,6 +141,9 @@ pub const SPOTS_KEY: &str = "spotsKey";
 /// what the analysis is made from, and never cleared by it.
 pub const SPOTS_MANUAL: &str = "spotsManual";
 pub const SPOTS_OFF: &str = "spotsOff";
+/// Hidden parameter of the user's choice of a face where the clip shows several
+/// ([`faces::decode_picks`]). The analysis depends on it.
+pub const FACES: &str = "faces";
 
 /// The three versions, each bumped when its own stage changes what it produces:
 /// - `ANALYSIS_VERSION`: step A (a frame's face and skin mask). In the per-frame analysis cache,
@@ -283,6 +287,7 @@ pub fn specs() -> Vec<EffectSpec> {
             p(SPOTS_KEY, "Spots Key", Value::Str(String::new()), ParamUi::Hidden),
             p(SPOTS_MANUAL, "Manual Spots", Value::Str(String::new()), ParamUi::Hidden),
             p(SPOTS_OFF, "Spots Off", Value::Str(String::new()), ParamUi::Hidden),
+            p(FACES, "Faces", Value::Str(String::new()), ParamUi::Hidden),
         ],
         render,
         gpu: false,
@@ -351,6 +356,16 @@ trait Eyes: Sync {
         let _ = prev;
         self.mesh(rgb, w, h)
     }
+    /// The mesh of the face known to be at `at`. By default the frame's face.
+    fn mesh_at(&self, rgb: &[[f32; 3]], w: usize, h: usize, at: &Face) -> Option<Vec<[f32; 3]>> {
+        let _ = at;
+        self.mesh(rgb, w, h)
+    }
+    /// The meshes of the frame's faces besides `known`. By default none.
+    fn other_meshes(&self, rgb: &[[f32; 3]], w: usize, h: usize, known: &[&[[f32; 3]]]) -> Vec<Vec<[f32; 3]>> {
+        let _ = (rgb, w, h, known);
+        Vec::new()
+    }
 }
 
 struct Installed {
@@ -391,6 +406,14 @@ impl Eyes for Installed {
         let prev = effectcraft_segment::mediapipe::Mesh { points: prev.to_vec(), score: 1.0 };
         f.follow_3d(rgb, w, h, &prev).ok().flatten().map(|m| m.points)
     }
+    fn mesh_at(&self, rgb: &[[f32; 3]], w: usize, h: usize, at: &Face) -> Option<Vec<[f32; 3]>> {
+        let f = self.face.as_ref()?;
+        f.find_near(rgb, w, h, [at.x, at.y], at.h).ok().flatten().map(|m| m.points)
+    }
+    fn other_meshes(&self, rgb: &[[f32; 3]], w: usize, h: usize, known: &[&[[f32; 3]]]) -> Vec<Vec<[f32; 3]>> {
+        let found = self.face.as_ref().and_then(|f| f.find_others(rgb, w, h, known).ok());
+        found.unwrap_or_default().into_iter().map(|m| m.points).collect()
+    }
 }
 
 // ------------------------------------------------------------------ render
@@ -412,8 +435,8 @@ fn render_heal(eyes: &dyn Eyes, mut buf: Buf, k: f32, linear: bool, heal: &Frame
     let smoothing = !(k.is_nan() || k <= 0.0);
     let (p, plan) = plan_with(eyes, &buf.img, heal, smoothing, linear);
     spots::apply_heal(&mut buf.img, &plan, linear);
-    if let Some(p) = p.filter(|_| smoothing) {
-        smooth(&mut buf.img, &p, k, linear);
+    for p in p.iter().filter(|_| smoothing) {
+        smooth(&mut buf.img, p, k, linear);
     }
     buf
 }
@@ -428,6 +451,8 @@ pub struct FrameHealing {
     /// The tracked places of the followed spots kept ([`spots::SpotChoices::kept`]: moles by
     /// default, and the ones the user keeps): the filter leaves them alone.
     pub keep: Vec<KeepPlace>,
+    /// Where the faces to work on are, in a clip that shows several (empty: the frame's face).
+    pub scenes: Vec<Scene>,
 }
 
 impl FrameHealing {
@@ -438,33 +463,48 @@ impl FrameHealing {
 }
 
 /// Step C's plan of `img` (premultiplied RGBA in the working space) by `heal`, with the installed
-/// models, and `img`'s analysis, which is made when something may be healed or when `analyse` asks
+/// models, and `img`'s analysis (one of every face worked on), which is made when something may be healed or when `analyse` asks
 /// for it (the smoothing) and only then. The plan is the patches' changes ([`spots::plan_heal`],
 /// planned from `img`; the analysis's skin plane keeps them off what is not skin, and a frame
 /// without an analysis patches without that guard), then the soft blemish filter's
 /// ([`spots::plan_soften`], planned from `img` with the patches applied but with the analysis of
 /// `img` itself, so the analysis and its cache do not depend on the healing; only with an
 /// analysis). One [`spots::apply_heal`] of the whole plan adds every change in this order, which
-/// the GPU's one pass repeats. Nothing without a skin model.
-pub fn plan_frame(img: &Image, heal: &FrameHealing, analyse: bool, working_linear: bool) -> (Option<Arc<Portrait>>, Vec<Heal>) {
+/// the GPU's one pass repeats. Several faces are planned apart, each from `img` with the patches
+/// nearest to it: a pixel's shares of them add up to 1 ([`Scene::share`]). Nothing without a skin
+/// model.
+pub fn plan_frame(img: &Image, heal: &FrameHealing, analyse: bool, working_linear: bool) -> (Vec<Arc<Portrait>>, Vec<Heal>) {
     let (face, skin) = models();
-    let Some(skin) = skin else { return (None, Vec::new()) };
+    let Some(skin) = skin else { return (Vec::new(), Vec::new()) };
     plan_with(&Installed { face, skin }, img, heal, analyse, working_linear)
 }
 
 /// [`plan_frame`] with the networks `eyes`.
-fn plan_with(eyes: &dyn Eyes, img: &Image, heal: &FrameHealing, analyse: bool, linear: bool) -> (Option<Arc<Portrait>>, Vec<Heal>) {
+fn plan_with(eyes: &dyn Eyes, img: &Image, heal: &FrameHealing, analyse: bool, linear: bool) -> (Vec<Arc<Portrait>>, Vec<Heal>) {
     if !analyse && heal.is_idle() {
-        return (None, Vec::new());
+        return (Vec::new(), Vec::new());
     }
-    let (key, p) = analysis_with(eyes, img, linear);
-    let mut plan = if heal.patches.is_empty() { Vec::new() } else { spots::plan_heal(img, &heal.patches, p.as_deref(), linear) };
-    if let Some(portrait) = p.as_deref()
-        && heal.amount > 0.0
-    {
-        plan.extend(soften(key, img, &plan, portrait, heal, linear));
+    let looks = analyses_with(eyes, img, linear, &heal.scenes);
+    let one = looks.len() == 1;
+    let (mut portraits, mut plan) = (Vec::new(), Vec::new());
+    for (i, (key, p)) in looks.into_iter().enumerate() {
+        let own: Vec<Patch>;
+        let patches = if one {
+            &heal.patches
+        } else {
+            own = heal.patches.iter().filter(|q| faces::nearest(&heal.scenes, q.x, q.y) == Some(i)).cloned().collect();
+            &own
+        };
+        let mut heals = if patches.is_empty() { Vec::new() } else { spots::plan_heal(img, patches, p.as_deref(), linear) };
+        if let Some(portrait) = p.as_deref()
+            && heal.amount > 0.0
+        {
+            heals.extend(soften(key, img, &heals, portrait, heal, linear));
+        }
+        plan.extend(heals);
+        portraits.extend(p);
     }
-    (p, plan)
+    (portraits, plan)
 }
 
 #[cfg(test)]
@@ -507,7 +547,7 @@ fn soften(key: u64, img: &Image, patches: &[Heal], p: &Portrait, heal: &FrameHea
 }
 
 /// The stored spot tracks of an instance, parsed once per text (`None`: not analysed, no spot,
-/// or unreadable).
+/// or unreadable; an analysis without a spot that tells faces apart is one too).
 pub fn heal_tracks(params: &Params) -> Option<Arc<HealTracks>> {
     heal_tracks_of(params.s(SPOTS))
 }
@@ -518,7 +558,7 @@ pub fn heal_tracks_of(text: &str) -> Option<Arc<HealTracks>> {
     if text.is_empty() {
         return None;
     }
-    C.get(text, HealTracks::decode).map(|(_, t)| t).filter(|t| !t.spots.is_empty())
+    C.get(text, HealTracks::decode).map(|(_, t)| t).filter(|t| !t.spots.is_empty() || !t.faces.is_empty())
 }
 
 /// The user's choices of an instance (the hand-made spots and the switched-off ones).
@@ -538,20 +578,25 @@ fn blemishes(params: &Params) -> f32 {
 /// another shape or outside the analysed time; idle at Blemishes 0.
 pub fn frame_healing(ctx: &EffectCtx, offset: [f64; 2], scale: f64) -> FrameHealing {
     let amount = blemishes(ctx.params);
-    if amount <= 0.0 {
-        return FrameHealing::default();
-    }
+    let sc = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let Some(t) = heal_tracks(ctx.params) else {
+        // Not analysed yet: the frame a face was just clicked on shows the choice at once.
+        let picked = faces::decode_picks(ctx.params.s(FACES)).into_iter().rev().find(|p| (p.t - ctx.time).abs() < 1e-3);
+        return FrameHealing { amount, scenes: picked.map(|p| Scene::alone(p.face).map([sc; 2], offset)).into_iter().collect(), ..FrameHealing::default() };
+    };
     let bare = FrameHealing { amount, ..FrameHealing::default() };
-    let Some(t) = heal_tracks(ctx.params) else { return bare };
     let Some(i) = t.frame_at(ctx.time) else { return bare };
     let (aw, ah) = (f64::from(t.size[0]), f64::from(t.size[1]));
     let [lw, lh] = ctx.layer_size;
-    let sc = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let sane = aw >= 1.0 && ah >= 1.0 && lw.is_finite() && lh.is_finite() && lw > 0.0 && lh > 0.0 && offset.iter().all(|v| v.is_finite());
     if !sane || (ah * lw / aw - lh).abs() > 2.0 {
         return bare;
     }
     let (kx, ky) = (sc * lw / aw, sc * lh / ah);
+    let scenes = t.faces.iter().filter_map(|p| Some(p.at(i)?.map([kx, ky], offset))).collect();
+    if amount <= 0.0 {
+        return FrameHealing { scenes, ..bare };
+    }
     let choices = spot_choices(ctx.params);
     let patches = t.patches(i, amount, [kx, ky], offset, |s| choices.enabled(s));
     // Mapped as `HealTracks::patches` maps its places; the radius by the mean of the two axes.
@@ -572,7 +617,7 @@ pub fn frame_healing(ctx: &EffectCtx, offset: [f64; 2], scale: f64) -> FrameHeal
             })
         })
         .collect();
-    FrameHealing { amount, patches, keep }
+    FrameHealing { amount, patches, keep, scenes }
 }
 
 /// The analysis of a frame: the square crop `side × side` at `(x0, y0)` that holds the face, the
@@ -607,6 +652,29 @@ pub fn portrait(img: &Image, working_linear: bool) -> Option<Arc<Portrait>> {
     portrait_with(&Installed { face, skin: skin? }, img, working_linear)
 }
 
+/// The places of all the faces the installed models see in `img` (frame pixels).
+pub fn faces_in(img: &Image, working_linear: bool) -> Vec<Face> {
+    let (face, Some(skin)) = models() else { return Vec::new() };
+    let Some((w, h, n)) = frame_size(img) else { return Vec::new() };
+    faces_with(&Installed { face, skin }, &network_rgb(img, working_linear, n), w, h, None, &[])
+}
+
+/// The places of a frame's faces; `known`: the mesh of one of them; `expected`: places to look at
+/// besides, where faces were a moment ago.
+fn faces_with(eyes: &dyn Eyes, rgb: &[[f32; 3]], w: usize, h: usize, known: Option<&[[f32; 3]]>, expected: &[Face]) -> Vec<Face> {
+    let others = eyes.other_meshes(rgb, w, h, known.as_slice());
+    let mut found: Vec<Face> = known.into_iter().chain(others.iter().map(Vec::as_slice)).filter_map(|m| Face::of(m, w, h)).collect();
+    for e in expected {
+        if found.iter().all(|f| f.apart(e) > 0.5)
+            && let Some(f) = eyes.mesh_at(rgb, w, h, e).and_then(|m| Face::of(&m, w, h))
+            && found.iter().all(|k| k.apart(&f) > 0.5)
+        {
+            found.push(f);
+        }
+    }
+    found
+}
+
 /// What the networks see in one frame: the inputs of the skin mask, and what the spot search of a
 /// clip ([`spots`]) collects from every frame.
 #[derive(Clone, Debug, PartialEq)]
@@ -626,11 +694,16 @@ pub struct FrameLook {
 /// classes the analysis of [`portrait`] builds its mask from. Not cached. `None`: no skin model, no
 /// face, or a frame too small or too large.
 pub fn look(img: &Image, working_linear: bool) -> Option<(Vec<[f32; 3]>, FrameLook)> {
+    look_at(img, working_linear, None)
+}
+
+/// [`look`] at the chosen face of `scene` (frame pixels).
+pub fn look_at(img: &Image, working_linear: bool, scene: Option<&Scene>) -> Option<(Vec<[f32; 3]>, FrameLook)> {
     let (face, skin) = models();
     let eyes = Installed { face, skin: skin? };
     let (w, h, n) = frame_size(img)?;
     let rgb = network_rgb(img, working_linear, n);
-    let got = look_with(&eyes, &rgb, w, h)?;
+    let got = look_with(&eyes, &rgb, w, h, scene)?;
     Some((rgb, got))
 }
 
@@ -642,21 +715,26 @@ fn frame_size(img: &Image) -> Option<(usize, usize, usize)> {
 }
 
 fn portrait_with(eyes: &dyn Eyes, img: &Image, linear: bool) -> Option<Arc<Portrait>> {
-    analysis_with(eyes, img, linear).1
+    analyses_with(eyes, img, linear, &[]).pop()?.1
 }
 
-/// `portrait_with` and the frame's content key (`content_key`; 0 for a frame the analysis does
-/// not take).
-fn analysis_with(eyes: &dyn Eyes, img: &Image, linear: bool) -> (u64, Option<Arc<Portrait>>) {
-    let Some((w, h, n)) = frame_size(img) else { return (0, None) };
-    let key = content_key(img, linear, eyes.key());
-    if let Some(hit) = cached(key) {
-        return (key, hit);
-    }
-    let rgb = network_rgb(img, linear, n);
-    let got = analyze(eyes, &rgb, w, h).map(Arc::new);
-    remember(key, got.clone());
-    (key, got)
+/// `portrait_with` of every face of `scenes` (the frame's face when empty), each with its key (the
+/// frame's `content_key` and the scene; 0 for a frame the analysis does not take).
+fn analyses_with(eyes: &dyn Eyes, img: &Image, linear: bool, scenes: &[Scene]) -> Vec<(u64, Option<Arc<Portrait>>)> {
+    let Some((w, h, n)) = frame_size(img) else { return vec![(0, None)] };
+    let frame = content_key(img, linear, eyes.key());
+    let mut rgb = None;
+    let mut one = |scene: Option<&Scene>| {
+        let key = scene.map_or(frame, |s| s.hash(mix, frame));
+        if let Some(hit) = cached(key) {
+            return (key, hit);
+        }
+        let rgb = rgb.get_or_insert_with(|| network_rgb(img, linear, n));
+        let got = analyze(eyes, rgb, w, h, scene).map(Arc::new);
+        remember(key, got.clone());
+        (key, got)
+    };
+    if scenes.is_empty() { vec![one(None)] } else { scenes.iter().map(|s| one(Some(s))).collect() }
 }
 
 /// Straight sRGB-encoded 0..1 colour of every pixel (what the networks and the mask see).
@@ -771,14 +849,15 @@ fn remember(key: u64, v: Option<Arc<Portrait>>) {
 
 // ------------------------------------------------------------------ analysis
 
-fn analyze(eyes: &dyn Eyes, rgb: &[[f32; 3]], w: usize, h: usize) -> Option<Portrait> {
-    let l = look_with(eyes, rgb, w, h)?;
+fn analyze(eyes: &dyn Eyes, rgb: &[[f32; 3]], w: usize, h: usize, scene: Option<&Scene>) -> Option<Portrait> {
+    let l = look_with(eyes, rgb, w, h, scene)?;
     // Glasses with hair over the face take the mesh's presence score to nothing while its eyes are
     // still in place. Without zones an eye is evened out as skin for those frames: it turns the
     // skin's colour and flickers. The unsure mesh only takes the mask off its features, so at worst
     // a patch of skin is left as it was; nothing is followed or measured by it.
     let unsure = if l.mesh.is_none() {
-        eyes.unsure_mesh_in(rgb, w, h, l.roi.map(|v| v as f32)).filter(|p| agrees(p, l.face_h, w, h, UNSURE_AGREES) && turn(p) <= UNSURE_TURN)
+        eyes.unsure_mesh_in(rgb, w, h, l.roi.map(|v| v as f32))
+            .filter(|p| agrees(p, l.face_h, w, h, UNSURE_AGREES) && turn(p) <= UNSURE_TURN && is_chosen(scene, p, w, h))
     } else {
         None
     };
@@ -796,7 +875,31 @@ fn turn(pts: &[[f32; 3]]) -> f32 {
     (b[2] - a[2]).abs().atan2((b[0] - a[0]).hypot(b[1] - a[1])).to_degrees()
 }
 
-fn look_with(eyes: &dyn Eyes, rgb: &[[f32; 3]], w: usize, h: usize) -> Option<FrameLook> {
+/// Whether a mesh is of the chosen face (any is without a choice).
+fn is_chosen(scene: Option<&Scene>, pts: &[[f32; 3]], w: usize, h: usize) -> bool {
+    scene.is_none_or(|s| Face::of(pts, w, h).is_some_and(|f| s.is_chosen(&f)))
+}
+
+/// What the networks see of the chosen face of `scene`, given its mesh when it has one: the same
+/// square and classes as [`look_with`]'s, without the skin that is another face's. Without a mesh
+/// the square is around the place the face is known to have; `None` when no face skin is there.
+fn look_chosen(eyes: &dyn Eyes, rgb: &[[f32; 3]], w: usize, h: usize, scene: &Scene, mesh: Option<Vec<[f32; 3]>>) -> Option<FrameLook> {
+    let at = mesh.as_deref().and_then(|m| Face::of(m, w, h)).unwrap_or(scene.chosen);
+    let face_h = f64::from(at.h);
+    let roi = roi_around(f64::from(at.x), f64::from(at.y), face_h, w, h)?;
+    let mut classes = segment(eyes, rgb, w, h, roi)?;
+    scene.cut(&mut classes, roi);
+    if mesh.is_none() {
+        blob(&classes, roi)?;
+    }
+    Some(FrameLook { mesh, roi, face_h, classes })
+}
+
+fn look_with(eyes: &dyn Eyes, rgb: &[[f32; 3]], w: usize, h: usize, scene: Option<&Scene>) -> Option<FrameLook> {
+    if let Some(s) = scene {
+        let mesh = eyes.mesh_at(rgb, w, h, &s.chosen).filter(|m| is_chosen(scene, m, w, h));
+        return look_chosen(eyes, rgb, w, h, s, mesh);
+    }
     let with_mesh = |pts: Vec<[f32; 3]>, face_h: f64| {
         let n = pts.len() as f64;
         let cx = pts.iter().map(|p| f64::from(p[0])).sum::<f64>() / n;
@@ -1391,6 +1494,7 @@ pub fn smooth(img: &mut Image, p: &Portrait, strength: f32, working_linear: bool
     });
 }
 
+pub mod faces;
 pub mod spots;
 
 #[cfg(test)]

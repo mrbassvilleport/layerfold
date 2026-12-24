@@ -636,7 +636,9 @@ deep on the mean face texture) through every frame, then fits every followed spo
 over the frames: the mark's exact place in every frame, one shape, and healed in every frame or
 left alone in all), and stores `HealTracks` (their places and fits, compactly
 encoded) in the effect's hidden Spots parameter with a key of its input, the models and the
-algorithm's version. `Session::edit` clears and queues analyses whose key no longer matches, and
+algorithm's version. A clip that shows several faces at once is analysed for each person apart
+(`skin_retouch::faces`: faces linked by place, split at cuts and given to at most six people), and
+everybody's places are stored in the same `HealTracks`. `Session::edit` clears and queues analyses whose key no longer matches, and
 `Session::poll_skin` starts queued ones in the app and notices other models being loaded. Frames
 are indexed by comp frame and looked up by layer time, so start time, In point and Stretch keep
 them aligned. Places are stored in layer pixels (each analysed buffer's offset taken away), so an

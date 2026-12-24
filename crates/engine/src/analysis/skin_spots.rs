@@ -5,7 +5,12 @@
 //! Retouch, `Renderer::layer_input`, at the layer's full size) for every comp frame between the
 //! layer's In and Out points, the frames Warp Stabilizer analyses, on a background thread:
 //! 1. "looking at the faces": every frame goes through `spots::ClipLook` (the networks) into a
-//!    `spots::SpotCollector`;
+//!    `spots::SpotCollector`. Where the clip shows several faces at once, the frames are first
+//!    looked through for all of them (`faces::FaceWatch`), then looked at again at every person's
+//!    face, or, after a click on one (`skin.face.choose`), at that one's alone. Each person has a
+//!    collector, a tracker and a fitter of their own through steps 1 to 5; the frames are rendered
+//!    once for all. The faces are stored with the spots (`HealTracks::faces`): the render of a frame
+//!    works on the same ones;
 //! 2. "finding blemishes": `SpotCollector::finish_with` (10-20 s on a long clip with no progress
 //!    to report; it gives up between batches of frames when cancelled);
 //! 3. "following blemishes": every frame again through a `spots::Tracker`, only when it
@@ -90,15 +95,17 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use effectcraft_effects::skin_retouch::faces::{self, ClipFaces, Face, FacePick, FaceWatch, Scene};
 use effectcraft_effects::skin_retouch::spots::{
     self, Click, ClipLook, ClipSpots, Fitter, HandFitter, HandMark, HealSpot, HealTracks, ManualSpot, SpotChoices, SpotCollector, Tracker, UvMap,
 };
-use effectcraft_effects::skin_retouch::{self, SPOTS, SPOTS_KEY, SPOTS_MANUAL, SPOTS_OFF};
+use effectcraft_effects::skin_retouch::{self, FACES, SPOTS, SPOTS_KEY, SPOTS_MANUAL, SPOTS_OFF};
 use effectcraft_keyframe::Value;
 use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerId, Project, PropGroup, Uid};
 use effectcraft_raster::Image;
 use effectcraft_render::{EvalCtx, ExprHost, FootageSource, LayerCache, Renderer};
 use effectcraft_time::Tick;
+use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::analysis::frames_key;
@@ -159,7 +166,10 @@ pub struct SkinShared {
     pub state: Mutex<SkinProgress>,
     result: Mutex<Option<HealTracks>>,
     /// Pass 1's result, given back by the worker (also when cancelled during steps 3 to 5).
-    clip: Mutex<Option<ClipSpots>>,
+    /// One for each person of `faces` (one when that is empty).
+    clip: Mutex<Option<Vec<ClipSpots>>>,
+    /// The people pass 1 told apart (layer pixels).
+    faces: Mutex<Vec<ClipFaces>>,
 }
 
 /// A running (or finished, not yet polled) clip analysis.
@@ -198,7 +208,9 @@ pub struct KeptClip {
     pub effect: Uid,
     /// The Spots Key of the frames it was made from: used only while it is the layer's key.
     key: String,
-    clip: ClipSpots,
+    /// One for each person of `faces` (one when that is empty).
+    clip: Vec<ClipSpots>,
+    faces: Vec<ClipFaces>,
     /// It holds the candidates too: an analysis can go on from it (`false`: the frames' records
     /// alone, all that following hand-made spots takes).
     whole: bool,
@@ -208,7 +220,8 @@ pub struct KeptClip {
 impl KeptClip {
     /// Another pass 1 of the same frames in its place: the fake networks of tests find no face
     /// mesh, without which nothing can be fitted.
-    pub(crate) fn set_clip(&mut self, clip: ClipSpots) {
+    /// `clip`: one for each person the stored analysis has.
+    pub(crate) fn set_clip(&mut self, clip: Vec<ClipSpots>) {
         self.clip = clip;
     }
 }
@@ -278,7 +291,11 @@ struct SkinWork {
     /// Every hand-made spot of the instance (kept ones too: switching is a render choice).
     manual: Vec<ManualSpot>,
     /// Pass 1's kept result: the networks need not look again.
-    clip: Option<ClipSpots>,
+    clip: Option<Vec<ClipSpots>>,
+    /// The people of the clip, when an analysis of these frames has told them apart already.
+    faces: Option<Vec<ClipFaces>>,
+    /// The faces the user clicked.
+    picks: Vec<FacePick>,
     /// The stored analysis of these very frames: its automatic spots and the hand-made ones it
     /// follows stay as they are, only the others are followed.
     base: Option<HealTracks>,
@@ -301,6 +318,11 @@ pub fn choices_of(g: &PropGroup) -> SpotChoices {
     SpotChoices::decode(str_of(g, SPOTS_MANUAL), str_of(g, SPOTS_OFF))
 }
 
+/// The faces the user clicked on this instance.
+pub fn picks_of(g: &PropGroup) -> Vec<FacePick> {
+    faces::decode_picks(str_of(g, FACES))
+}
+
 /// The hand-made spots of an instance its stored analysis does not follow (all of them without one).
 pub fn untracked(g: &PropGroup) -> Vec<usize> {
     choices_of(g).untracked(skin_retouch::heal_tracks_of(str_of(g, SPOTS)).as_deref())
@@ -316,7 +338,7 @@ fn untracked_places(p: &Project, target: (ItemId, LayerId, Uid)) -> Vec<[f32; 3]
 
 /// Whether instance `target` has a stored analysis made from its frames as they are now (with the
 /// loaded models): no new analysis of it is wanted.
-fn analysis_current(p: &Project, target: (ItemId, LayerId, Uid)) -> bool {
+pub(crate) fn analysis_current(p: &Project, target: (ItemId, LayerId, Uid)) -> bool {
     let Some(c) = p.comp(target.0) else { return false };
     let Some(l) = c.layer(target.1) else { return false };
     let Some(g) = l.props.find_group(target.2) else { return false };
@@ -346,13 +368,20 @@ fn models_part(saved: &str) -> String {
 /// no models are loaded).
 pub fn spots_key(p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -> Option<String> {
     let models = loaded_models()?;
-    Some(full_key(frames_key::analysis_key(p, comp, layer, uid) + &cut_at(p, comp, layer), &format!("{models:016x}")))
+    Some(full_key(frames_key::analysis_key(p, comp, layer, uid) + &own_part(p, comp, layer, uid), &format!("{models:016x}")))
 }
 
 /// Where the composition's end cuts a layer that goes on past it (`""`: it doesn't). The analysis
 /// stops there, so a longer composition shows frames it has not seen.
 fn cut_at(p: &Project, comp: ItemId, layer: &Layer) -> String {
     p.comp(comp).filter(|c| layer.out_point > c.duration).map(|c| format!("@{}", c.duration.0)).unwrap_or_default()
+}
+
+/// What else an analysis of instance `uid` depends on: [`cut_at`] and the faces the user chose
+/// (`""`: neither).
+fn own_part(p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -> String {
+    let chosen = layer.props.find_group(uid).map_or("", |g| str_of(g, FACES));
+    cut_at(p, comp, layer) + if chosen.is_empty() { "" } else { "&" } + chosen
 }
 
 /// Whether the analysis `text` is of another number of frames than `layer` has now. (More frames
@@ -390,10 +419,12 @@ pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, 
                 let saved = str_of(g, SPOTS_KEY);
                 let analysed = !str_of(g, SPOTS).is_empty();
                 let models = models_part(saved);
-                let cut = cut_at(after, *cid, l);
+                let cut = own_part(after, *cid, l, g.uid);
                 // (judged by themselves: a key saved before it held the cut says nothing of it, and
                 // such an analysis may be of fewer frames than the layer shows since)
-                let recut = analysed && (old_layer.is_some_and(|ol| cut_at(before, *cid, ol) != cut) || other_length(c, l, str_of(g, SPOTS)));
+                let recut = analysed
+                    && (old_layer.is_some_and(|ol| ol.props.find_group(g.uid).is_some() && own_part(before, *cid, ol, g.uid) != cut)
+                        || other_length(c, l, str_of(g, SPOTS)));
                 if analysed && (recut || !frames_key::analysis_key_matches(before, after, *cid, l, g.uid, saved, |k| full_key(k + &cut, &models))) {
                     clear.push((*cid, l.id, g.uid));
                     todo.push((*cid, l.id, g.uid));
@@ -486,6 +517,9 @@ fn run_work(w: &mut SkinWork, shared: &SkinShared) -> Result<Option<HealTracks>,
         s.fps = if dt > 0.0 { done as f64 / dt } else { 0.0 };
     };
 
+    let mut faces = w.faces.take();
+    // How person `who` is looked at in frame `k`, in its buffer's pixels (`None`: not there).
+    let view = |people: &[ClipFaces], who: usize, k: usize, off: [f64; 2]| faces::view(people, who, k).map(|s| s.map(|s| s.map([1.0; 2], off)));
     let clip = match w.clip.take() {
         // Pass 1 of these very frames is kept: the networks need not look again.
         Some(clip) => clip,
@@ -494,35 +528,67 @@ fn run_work(w: &mut SkinWork, shared: &SkinShared) -> Result<Option<HealTracks>,
             let uv = UvMap::canonical().ok_or("the face layout could not be built")?;
             // (with an analysis to add to, only the frames' records are wanted: no textures)
             let looks_only = w.base.is_some();
-            let mut col = SpotCollector::new(uv, n, spots::SENSITIVITY);
-            let mut look = ClipLook::new();
-            let step_t0 = web_time::Instant::now();
-            report(1, 0, step_t0);
-            let mut next = frame(0);
-            for k in 0..n {
-                if cancelled() {
-                    return Ok(None);
+            // Once more when the clip turns out to show several faces, now at every person's.
+            let cols = loop {
+                let people = faces.as_deref().unwrap_or_default();
+                let shown = people.iter().filter(|p| p.frames.iter().any(Option::is_some)).count();
+                let mut eyes: Vec<(ClipLook, SpotCollector)> =
+                    (0..people.len().max(1)).map(|_| (ClipLook::new(), SpotCollector::among(shown, uv.clone(), n, spots::SENSITIVITY))).collect();
+                let mut watch = faces.is_none().then(|| FaceWatch::new(n));
+                let step_t0 = web_time::Instant::now();
+                report(1, 0, step_t0);
+                let mut next = frame(0);
+                for k in 0..n {
+                    if cancelled() {
+                        return Ok(None);
+                    }
+                    let (img, off) = next.take().ok_or("no frame")??;
+                    let (iw, ih) = (img.width as usize, img.height as usize);
+                    let (seen, ahead) = rayon::join(
+                        || {
+                            let rgb = ClipLook::pixels(&img, w.linear).filter(|_| skin_retouch::models().1.is_some()).ok_or_else(|| unusable(&img))?;
+                            // (several faces seen already: this pass only tells them apart)
+                            if let Some(watch) = watch.as_mut().filter(|w| w.crowded()) {
+                                watch.add(&rgb, iw, ih, &ClipLook::faces(&rgb, iw, ih, None, &watch.recent()), off);
+                                return Ok(());
+                            }
+                            let mut first = None;
+                            for (who, (look, col)) in eyes.iter_mut().enumerate() {
+                                let fl = view(people, who, k, off).and_then(|at| look.see(&rgb, iw, ih, at.as_ref()));
+                                col.add(k, if looks_only { &[] } else { &rgb }, iw, ih, fl.as_ref());
+                                first = first.or(fl);
+                            }
+                            if let Some(watch) = &mut watch {
+                                watch.add(&rgb, iw, ih, &ClipLook::faces(&rgb, iw, ih, first.as_ref(), &watch.recent()), off);
+                            }
+                            Ok::<(), String>(())
+                        },
+                        || frame(k + 1),
+                    );
+                    seen?;
+                    next = ahead;
+                    report(1, k + 1, step_t0);
                 }
-                let (img, _) = next.take().ok_or("no frame")??;
-                let (seen, ahead) = rayon::join(
-                    || {
-                        let (rgb, fl) = look.look(&img, w.linear).ok_or_else(|| unusable(&img))?;
-                        col.add(k, if looks_only { &[] } else { &rgb }, img.width as usize, img.height as usize, fl.as_ref());
-                        Ok::<(), String>(())
-                    },
-                    || frame(k + 1),
-                );
-                seen?;
-                next = ahead;
-                report(1, k + 1, step_t0);
-            }
-            drop(look);
+                let cols: Vec<SpotCollector> = eyes.into_iter().map(|(_, col)| col).collect();
+                let Some(watch) = watch else { break cols };
+                let picks: Vec<(usize, Face)> = w
+                    .picks
+                    .iter()
+                    .map(|p| (((p.t - w.start) / w.frame_duration).round(), p.face))
+                    .filter(|(k, _)| *k >= 0.0 && *k < n as f64)
+                    .map(|(k, f)| (k as usize, f))
+                    .collect();
+                faces = Some(watch.finish(&picks));
+                if !watch.crowded() {
+                    break cols;
+                }
+            };
 
             // 2. The candidates.
             if !looks_only {
                 report(2, 0, web_time::Instant::now());
             }
-            let Some(clip) = col.finish_with(&cancelled) else { return Ok(None) };
+            let Some(clip) = cols.into_iter().map(|c| c.finish_with(&cancelled)).collect::<Option<Vec<_>>>() else { return Ok(None) };
             clip
         }
     };
@@ -546,6 +612,8 @@ fn run_work(w: &mut SkinWork, shared: &SkinShared) -> Result<Option<HealTracks>,
         Ok(true)
     };
 
+    let faces = faces.unwrap_or_default();
+    *lock(&shared.faces) = faces.clone();
     let layer_size = ctx0.effect_bounds(layer).0;
     let choices = SpotChoices { manual: w.manual.clone(), ..SpotChoices::default() };
     let (mut tracks, mut clip) = match w.base.take() {
@@ -555,43 +623,79 @@ fn run_work(w: &mut SkinWork, shared: &SkinShared) -> Result<Option<HealTracks>,
             (base, clip)
         }
         None => match automatic(w, clip, &each_frame, shared, layer_size)? {
-            Some(got) => got,
+            Some((tracks, clip)) => (HealTracks { faces: faces.clone(), ..tracks }, clip),
             None => return Ok(None),
         },
     };
 
-    // 6. The hand-made spots the tracks do not hold, each from its clicked frame.
+    // 6. The hand-made spots the tracks do not hold, each from its clicked frame, on the face it was
+    // clicked on.
     let hand = {
-        let marks: Vec<HandMark> = choices
+        let marks: Vec<(usize, HandMark)> = choices
             .untracked(Some(&tracks))
             .into_iter()
             .filter_map(|index| {
-                let spot = *w.manual.get(index)?;
+                let mut spot = *w.manual.get(index)?;
                 let click = spot.click.and_then(|c| {
                     let k = ((c.t - w.start) / w.frame_duration).round();
                     (k >= 0.0 && k < n as f64).then_some((k as usize, [f64::from(c.x), f64::from(c.y)]))
                 });
-                Some(HandMark { index, spot, click })
+                let (at, u) = spots::person_of(spot.u);
+                spot.u = u;
+                let there = click.map_or(vec![], |(k, _)| faces::people_at(&faces, k));
+                let who = match click {
+                    Some((_, [x, y])) if !there.is_empty() => {
+                        let scenes: Vec<Scene> = there.iter().map(|(_, s)| s.clone()).collect();
+                        // Made on a face that is not retouched now: it waits until that one is again.
+                        there.get(faces::owner(&scenes, x as f32, y as f32)?)?.0
+                    }
+                    // (on someone the analysis does not have now)
+                    _ if at >= clip.len() => return None,
+                    _ => at,
+                };
+                Some((who, HandMark { index, spot, click }))
             })
             .collect();
         // The frames that lack the mesh, once: the kept records hold what was found.
-        let dark: Vec<usize> = if marks.is_empty() {
-            Vec::new()
-        } else {
-            (0..n).filter(|k| clip.records.get(*k).and_then(Option::as_ref).is_some_and(|r| r.mesh.is_none() && r.late.is_none())).collect()
-        };
+        let dark: Vec<(usize, usize)> = clip
+            .iter()
+            .enumerate()
+            .filter(|(who, _)| marks.iter().any(|(m, _)| m == who))
+            .flat_map(|(who, c)| {
+                c.records.iter().enumerate().filter(|(_, r)| r.as_ref().is_some_and(|r| r.mesh.is_none() && r.late.is_none())).map(move |(k, _)| (who, k))
+            })
+            .collect();
         let step_t0 = web_time::Instant::now();
-        for (i, &k) in dark.iter().enumerate() {
+        for (i, &(who, k)) in dark.iter().enumerate() {
             if cancelled() {
                 break;
             }
             report(1, i * n / dark.len(), step_t0);
-            let (img, _) = frame(k).ok_or("no frame")??;
-            if let Some(r) = clip.records.get_mut(k).and_then(Option::as_mut) {
-                r.late = Some(spots::late_mesh(&img, w.linear, r));
+            let (img, off) = frame(k).ok_or("no frame")??;
+            if let Some(r) = clip.get_mut(who).and_then(|c| c.records.get_mut(k)).and_then(Option::as_mut) {
+                r.late = Some(spots::late_mesh(&img, w.linear, r, view(&faces, who, k, off).flatten().as_ref()));
             }
         }
-        follow_by_hand(&marks, &clip, w.linear, &frame, &each_frame, layer_size, tracks.clone())
+        // (every person's spots in a pass over the frames of their own: made by hand, they are few)
+        let mut found = Ok(Some(Vec::new()));
+        for (who, c) in clip.iter().enumerate() {
+            let own: Vec<HandMark> = marks.iter().filter(|(m, _)| *m == who).map(|(_, m)| *m).collect();
+            if own.is_empty() {
+                continue;
+            }
+            match (&mut found, follow_by_hand(&own, c, w.linear, &frame, &each_frame, layer_size, tracks.clone())) {
+                (Ok(Some(all)), Ok(Some(more))) => all.extend(more.into_iter().map(|h| {
+                    // Known by the place its list has it at.
+                    let uv = w.manual.get(h.index).map_or(h.uv, ManualSpot::uv);
+                    HealSpot { uv, ..h }
+                })),
+                (_, other) => {
+                    found = other;
+                    break;
+                }
+            }
+        }
+        found
     };
     // (cancelled or failed too: the next add needs no networks)
     *lock(&shared.clip) = Some(clip);
@@ -606,61 +710,72 @@ type Shown = Option<Result<(Arc<Image>, [f64; 2]), String>>;
 type Seen<'a> = dyn FnMut(usize, &Image, [f64; 2]) -> Result<(), String> + Send + 'a;
 type Every<'a> = dyn Fn(u8, &mut Seen<'_>) -> Result<bool, String> + 'a;
 
-/// Steps 3 to 5: the automatic spots of `clip` followed and fitted, in layer pixels (`None`:
-/// cancelled, `clip` put into `shared`).
+/// Steps 3 to 5: the automatic spots of every person of `clip` followed and fitted, in layer pixels
+/// (`None`: cancelled, `clip` put into `shared`).
 fn automatic(
     w: &SkinWork,
-    clip: ClipSpots,
+    clip: Vec<ClipSpots>,
     each_frame: &Every<'_>,
     shared: &SkinShared,
     layer_size: [f64; 2],
-) -> Result<Option<(HealTracks, ClipSpots)>, String> {
+) -> Result<Option<(HealTracks, Vec<ClipSpots>)>, String> {
     // 3. Following the healed candidates, only when there are any.
-    let mut tracker = Tracker::new(clip, w.fps);
+    let mut trackers: Vec<Tracker> = clip.into_iter().map(|c| Tracker::new(c, w.fps)).collect();
     let mut offsets = vec![[0.0f64; 2]; w.times.len()];
-    let followed = if tracker.needs_frames() {
+    let followed = if trackers.iter().any(Tracker::needs_frames) {
         each_frame(3, &mut |k, img, off| {
             if let Some(o) = offsets.get_mut(k) {
                 *o = off;
             }
             let rgb = ClipLook::pixels(img, w.linear).ok_or_else(|| unusable(img))?;
-            tracker.add(k, &rgb, img.width as usize, img.height as usize);
+            trackers.par_iter_mut().filter(|t| t.needs_frames()).for_each(|t| t.add(k, &rgb, img.width as usize, img.height as usize));
             Ok(())
         })
     } else {
         Ok(true)
     };
     if !matches!(followed, Ok(true)) {
-        *lock(&shared.clip) = Some(tracker.into_clip());
+        *lock(&shared.clip) = Some(trackers.into_iter().map(Tracker::into_clip).collect());
         return followed.map(|_| None);
     }
-    let (mut tracks, clip) = tracker.finish_keep(w.start, w.frame_duration);
+    let (mut tracks, clip): (Vec<HealTracks>, Vec<ClipSpots>) = trackers.into_iter().map(|t| t.finish_keep(w.start, w.frame_duration)).unzip();
 
     // 4 and 5. The fit of every followed spot, on the analysed frames (the tracker's pixels).
     let fits = {
-        let mut fitter = Fitter::new(&tracks, &clip.records, clip.size);
+        let mut fitters: Vec<Fitter> = tracks.iter().zip(&clip).map(|(t, c)| Fitter::new(t, &c.records, c.size)).collect();
         let mut done = Ok(true);
-        let passes = if fitter.needs_frames() { Fitter::PASSES } else { 0 };
+        let passes = if fitters.iter().any(Fitter::needs_frames) { Fitter::PASSES } else { 0 };
         for pass in 0..passes {
             done = each_frame(4 + pass as u8, &mut |k, img, _| {
                 let rgb = ClipLook::pixels(img, w.linear).ok_or_else(|| unusable(img))?;
-                fitter.add(pass, k, &rgb, img.width as usize, img.height as usize);
+                for f in fitters.iter_mut().filter(|f| f.needs_frames()) {
+                    f.add(pass, k, &rgb, img.width as usize, img.height as usize);
+                }
                 Ok(())
             });
             if !matches!(done, Ok(true)) {
                 break;
             }
         }
-        done.map(|all| all.then(|| fitter.finish()))
+        done.map(|all| all.then(|| fitters.into_iter().map(Fitter::finish).collect::<Vec<_>>()))
     };
     let Ok(Some(fits)) = fits else {
         *lock(&shared.clip) = Some(clip);
         return fits.map(|_| None);
     };
-    for (s, f) in tracks.spots.iter_mut().zip(fits) {
-        s.fit = Some(f);
+    let mut all: Option<HealTracks> = None;
+    for (who, (mut t, fits)) in tracks.drain(..).zip(fits).enumerate() {
+        for (s, f) in t.spots.iter_mut().zip(fits) {
+            s.fit = Some(f);
+            s.uv[0] = spots::person_u(who, s.uv[0]);
+        }
+        match &mut all {
+            Some(a) => a.spots.extend(t.spots),
+            None => all = Some(t),
+        }
     }
-    Ok(Some((to_layer(tracks, &offsets, layer_size), clip)))
+    let all = all.ok_or("nothing was looked at")?;
+    Ok(Some((to_layer(all, &offsets, layer_size), clip)))
 }
 
 /// Step 6: `marks` followed on the frames of `clip`, in layer pixels (`None`: cancelled). `like`:
@@ -828,7 +943,7 @@ impl Session {
             self.skin.pending.retain(|x| *x != target);
             // (with the job's models while none are loaded: the same ones may come back)
             if let Some(l) = self.project.comp(target.0).and_then(|c| c.layer(target.1)) {
-                let frames = frames_key::analysis_key(&self.project, target.0, l, target.2) + &cut_at(&self.project, target.0, l);
+                let frames = frames_key::analysis_key(&self.project, target.0, l, target.2) + &own_part(&self.project, target.0, l, target.2);
                 self.skin.stop_for(target, full_key(frames, &models_part(&key)));
             }
             self.skin.stop_for(target, key);
@@ -1017,9 +1132,23 @@ impl Session {
     }
 
     /// `reuse`: to follow hand-made spots (an add), which a track-only job can do; else a full
-    /// analysis. `asked`: by the user (Analyze), not from the queue ([`SkinJob::asked`]).
+    /// analysis. `asked`: by the user (Analyze), not from the queue ([`SkinJob::asked`]). With
+    /// `wait` a running job that is another instance's is waited out, and one whose frames or chosen
+    /// face an edit changed meanwhile (its result would be dropped) is stopped.
     fn start_skin_job(&mut self, comp: ItemId, layer: LayerId, effect: Uid, wait: bool, reuse: bool, asked: bool) -> Result<usize, String> {
         let target = (comp, layer, effect);
+        if let Some((at, key)) = self.skin.job.as_ref().filter(|j| wait && !j.is_finished()).map(|j| ((j.comp, j.layer, j.effect), j.key.clone())) {
+            let stale = self.skin_key(at).is_some_and(|k| k != key);
+            if stale || at != target {
+                if self.skin_holds() {
+                    return Err(HELD.into());
+                }
+                if stale {
+                    self.stop_skin();
+                }
+                self.wait_skin_job();
+            }
+        }
         if let Some(j) = self.skin.job.as_mut().filter(|j| !j.is_finished()) {
             if (j.comp, j.layer, j.effect) != target {
                 return Err("a Skin Retouch analysis is already running".into());
@@ -1071,8 +1200,10 @@ impl Session {
         let n = times.len();
         let manual = fx.groups().nth(index).map_or(Vec::new(), |g| choices_of(g).manual);
         let given = manual.clone();
+        let picks = fx.groups().nth(index).map_or(Vec::new(), picks_of);
         // A full analysis makes a new pass 1: the kept one goes now, so two are never held at once.
-        let kept = self.skin.kept.take().filter(|k| reuse && (k.comp, k.layer, k.effect) == target && k.key == key && k.clip.records.len() == n);
+        let kept =
+            self.skin.kept.take().filter(|k| reuse && (k.comp, k.layer, k.effect) == target && k.key == key && k.clip.iter().all(|c| c.records.len() == n));
         // An analysis of these very frames is only added to.
         let base = if reuse && analysis_current(&project, target) {
             fx.groups().nth(index).and_then(|g| HealTracks::decode(str_of(g, SPOTS))).filter(|t| t.frames == n)
@@ -1096,6 +1227,8 @@ impl Session {
             start,
             frame_duration,
             manual,
+            faces: base.as_ref().map(|b| b.faces.clone()).or_else(|| kept.as_ref().map(|k| k.faces.clone())),
+            picks,
             clip: kept.map(|k| k.clip),
             base,
         };
@@ -1139,6 +1272,15 @@ impl Session {
         if let Some(why) = self.skin_analysis_blocked() {
             return Err(why.into());
         }
+        let mut there = self.skin_people((comp, layer, effect), t);
+        let (who, scene) = if there.is_empty() {
+            (0, None)
+        } else {
+            let scenes: Vec<Scene> = there.iter().map(|(_, s)| s.clone()).collect();
+            let k = faces::owner(&scenes, x as f32, y as f32).ok_or("the retouch leaves this face alone: choose it first")?;
+            let (who, scene) = there.swap_remove(k);
+            (who, Some(scene))
+        };
         if !(x.is_finite() && y.is_finite()) || radius.is_some_and(|r| !(r.is_finite() && r > 0.0)) {
             return Err("x, y and radius must be finite numbers, radius above 0".into());
         }
@@ -1157,12 +1299,13 @@ impl Session {
         let ctx = EvalCtx { expr: self.expr.as_deref(), ..ctx };
         let (img, off) = crate::camera_track::input_frame(&r, &ctx, l, index).ok_or_else(|| format!("the layer has no frame at {:.3} s", t.seconds()))?;
         let linear = effectcraft_render::color::Pipe::of(&project.settings).linear;
-        let Some((_, look)) = skin_retouch::look(&img, linear) else {
+        let scene = scene.map(|s| s.map([1.0; 2], off));
+        let Some((_, look)) = skin_retouch::look_at(&img, linear, scene.as_ref()) else {
             return Err(if skin_retouch::models().1.is_none() { unusable(&img) } else { "no face was found on this frame: try another frame".into() });
         };
         let mut rec = spots::record_of(&look, skin_retouch::segment::selfie::SIZE).ok_or("no face was found on this frame: try another frame")?;
         if rec.mesh.is_none() {
-            rec.late = Some(spots::late_mesh(&img, linear, &rec));
+            rec.late = Some(spots::late_mesh(&img, linear, &rec, scene.as_ref()));
         }
         let mesh = rec.any_mesh().ok_or("the face's mesh was not found on this frame (a face turned far away has none): try another frame")?;
         let uv = UvMap::canonical().ok_or("the face layout could not be built")?;
@@ -1189,10 +1332,47 @@ impl Session {
             f.anchor(0, &img, linear, off);
             f.add(0, 0, &img, linear);
             f.end_pass(0);
-            let like = HealTracks { start: 0.0, frame_duration: 1.0, size: [1, 1], frames: 1, spots: f.finish() };
+            let like = HealTracks { faces: Default::default(), start: 0.0, frame_duration: 1.0, size: [1, 1], frames: 1, spots: f.finish() };
             to_layer(like, &[off], ctx.effect_bounds(l).0).spots
         };
-        Ok((spot, now.into_iter().find(HealSpot::heals)))
+        let spot = ManualSpot { u: spots::person_u(who, spot.u), ..spot };
+        Ok((spot, now.into_iter().find(HealSpot::heals).map(|h| HealSpot { uv: spot.uv(), ..h })))
+    }
+
+    /// The people instance `target` retouches at comp time `t`, each one's place in the list and their
+    /// face among the others (layer pixels): its stored analysis's, or the one clicked on that very
+    /// frame while there is none. Empty: a clip that never shows two, or nobody there.
+    pub fn skin_people(&self, target: (ItemId, LayerId, Uid), t: Tick) -> Vec<(usize, Scene)> {
+        let Some(l) = self.project.comp(target.0).and_then(|c| c.layer(target.1)) else { return Vec::new() };
+        let Some(g) = l.props.find_group(target.2) else { return Vec::new() };
+        let time = l.layer_time(t).seconds();
+        match skin_retouch::heal_tracks_of(str_of(g, SPOTS)) {
+            Some(tracks) => tracks.frame_at(time).map_or(Vec::new(), |i| faces::people_at(&tracks.faces, i)),
+            None => picks_of(g).into_iter().rev().find(|p| (p.t - time).abs() < 1e-3).map(|p| (0, Scene::alone(p.face))).into_iter().collect(),
+        }
+    }
+
+    /// The face at layer pixel `(x, y)` of the layer's input to instance `target` at comp time `t`.
+    pub fn skin_face_at(&self, target: (ItemId, LayerId, Uid), t: Tick, x: f64, y: f64) -> Result<FacePick, String> {
+        if let Some(why) = self.skin_analysis_blocked() {
+            return Err(why.into());
+        }
+        let project = &self.project;
+        let c = project.comp(target.0).ok_or("no composition")?;
+        let l = c.layer(target.1).ok_or("no layer")?;
+        let index = l.effects().and_then(|fx| fx.groups().position(|g| g.uid == target.2)).ok_or("no such effect")?;
+        let mut r = Renderer::new(project, self.footage.as_ref(), crate::offload::analysis_opts(None));
+        r.expr = self.expr.as_deref();
+        r.cache = Some(&self.layer_cache);
+        let ctx = EvalCtx { expr: self.expr.as_deref(), ..EvalCtx::new(project, target.0, c, t) };
+        let (img, off) = crate::camera_track::input_frame(&r, &ctx, l, index).ok_or_else(|| format!("the layer has no frame at {:.3} s", t.seconds()))?;
+        let (bx, by) = ((x + off[0]) as f32, (y + off[1]) as f32);
+        skin_retouch::faces_in(&img, effectcraft_render::color::Pipe::of(&project.settings).linear)
+            .into_iter()
+            .filter(|f| f.distance(bx, by) < 0.8)
+            .min_by(|a, b| a.distance(bx, by).total_cmp(&b.distance(bx, by)))
+            .and_then(|f| FacePick::new(l.layer_time(t).seconds(), Face { x: (f64::from(f.x) - off[0]) as f32, y: (f64::from(f.y) - off[1]) as f32, h: f.h }))
+            .ok_or_else(|| "no face was found at this place: click the middle of a face, on a frame that shows it clearly".into())
     }
 
     /// The stored analysis of instance `target` with `spot`, healed on its clicked frame, put in
@@ -1237,8 +1417,18 @@ impl Session {
         // Pass 1 is kept while it is for the layer's frames as they are now.
         if let Some(clip) = lock(&job.shared.clip).take() {
             let l = self.project.comp(job.comp).and_then(|c| c.layer(job.layer)).filter(|l| l.props.find_group(job.effect).is_some());
-            if l.and_then(|l| spots_key(&self.project, job.comp, l, job.effect)).is_some_and(|k| k == job.key) && clip.records.len() == job.frames {
-                self.skin.kept = Some(KeptClip { comp: job.comp, layer: job.layer, effect: job.effect, key: job.key.clone(), clip, whole: job.whole });
+            if l.and_then(|l| spots_key(&self.project, job.comp, l, job.effect)).is_some_and(|k| k == job.key)
+                && clip.iter().all(|c| c.records.len() == job.frames)
+            {
+                self.skin.kept = Some(KeptClip {
+                    comp: job.comp,
+                    layer: job.layer,
+                    effect: job.effect,
+                    key: job.key.clone(),
+                    clip,
+                    faces: lock(&job.shared.faces).clone(),
+                    whole: job.whole,
+                });
             }
         }
         let target = (job.comp, job.layer, job.effect);

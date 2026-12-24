@@ -19,7 +19,8 @@ itself, with only cursors, captions and the before/after line added on top. [CHA
 
 An effect that smooths skin, evens its colour and takes pimples out of the whole clip, while moles, eyes,
 brows, lips and hair stay as they are. It finds the marks itself, and a click in the viewer changes its mind
-about any of them. It works on your computer and needs two MediaPipe models, which Settings downloads when you ask.
+about any of them. When a clip shows several people, one effect retouches all of them, or only the one you
+choose. It works on your computer and needs two MediaPipe models, which Settings downloads when you ask.
 
 ![A turning face, with a line moving between the original and the retouched picture](docs/images/skin-retouch/before-after.webp)
 

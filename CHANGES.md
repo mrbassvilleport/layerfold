@@ -124,6 +124,14 @@ this repository with that tag. Most of the changes are in `crates/ui-egui/`, `cr
   by itself. The choices are kept when the clip is analysed again. The commands are `skin.spots`,
   `skin.spot.add`, `skin.spot.set` and `skin.spot.remove` (`spots/choice.rs`,
   `crates/ui-egui/src/panels/skin_spots_tool.rs`).
+- In a clip that shows several people one Skin Retouch works on all of them. The analysis notes every
+  face, links them from frame to frame and gives each person a square, a mask and an analysis of their
+  own (`crates/effects/src/skin_retouch/faces.rs`), up to six people. Someone small in the background is
+  left alone. A Ctrl+click on a face in Edit Spots, or `skin.face.choose`, leaves that one person: the
+  others' skin is taken out of the retouch, also cheek to cheek. `skin.face.reset` goes back to everybody,
+  `skin.faces` lists the faces. A clip that shows one face at a time is analysed as before.
+- Analyses (Skin Retouch's, Warp Stabilizer's and others) of footage that a command imported with forward
+  slashes on Windows are kept when the project is reopened (`crates/engine/src/analysis/frames_key.rs`).
 - The face surface layout for that analysis is derived from MediaPipe's canonical face model (see
   `ATTRIBUTION.md`).
 - Blemishes also runs a soft blemish filter on every frame that has a face, with no analysis needed
@@ -232,9 +240,14 @@ a script can still write and read files through other commands, even with its pe
 - All expressions share one JavaScript environment (from `crates/expr`). An expression that deliberately
   redefines a shared function can get around the locked group check. The result is an allowed delete,
   which Undo reverses.
-- Skin Retouch works with one face per frame, the one it is surest of. With two people in the picture
-  the smoothing can jump from one to the other, which flickers. Two copies of the layer, each masked
-  to one person and with its own Skin Retouch, get around it.
+- Skin Retouch has one Strength and one Blemishes for everybody in the clip; different amounts take two
+  effects on the same layer with one face chosen in each. Until the analysis of a clip with several faces
+  is done only one of them is smoothed, and the smoothing can jump between them. Faces are told apart by
+  place, not by likeness, which matters when one person was chosen: after a cut the face at the same
+  place is taken, else the most prominent one, and people who cross in front of each other can be mixed
+  up. A Ctrl+click on the right face in that shot corrects it. Two faces that almost touch can be seen as
+  one, and the second one's eyes then lose their protection. Checked on two real clips with two people
+  each and on generated ones; people crossing and faces in the background only in automated tests.
 - Skin Retouch looks at every frame on its own: about 0.2 s of CPU work for a new 1080×1920 frame, so
   frames that aren't cached yet play slowly. A face turned far from the camera can get no face mesh, and
   then eyes, brows and lips are protected only by the rougher segmentation mask. Checked on two clips.
@@ -256,9 +269,6 @@ a script can still write and read files through other commands, even with its pe
   networks on that frame, so the window pauses for a moment. Its circle appears once it has been
   followed. After the project is reopened, the first added mark starts a full analysis. Checked on
   one clip.
-- An analysis key hashes the footage path as written. A file imported through a command with forward
-  slashes on Windows gets its path rewritten when the project is reopened, and its analyses (Skin
-  Retouch's and Warp Stabilizer's alike) are then made again.
 - Interface translations are incomplete.
 - Building the MSI needs a licence bundle in `editor/output/share-windows/`, which isn't in this
   repository and no script here creates. The program itself builds without it.

@@ -18,11 +18,17 @@
 //! bit first, padded to whole bytes, `grain` (2 zigzag varints, 1/8 pixel), `skin` (3 zigzag
 //! varints, 1/8) and runs like the places', a fit place being `x, y` in 1/8 pixel, the 2×2 `m` in
 //! 1/1024 (all zigzag) and `amount` in 1/255 (plain in the first place), deltas after the first.
+//! After the last spot, only for a clip that shows several faces at once ([`ClipFaces`]): for every
+//! person retouched (at most [`MAX_PEOPLE`], to the end of the text), per frame
+//! a varint, 0 for nothing known, else twice the number of faces plus 1 where the chosen one was
+//! seen; then the faces, the chosen one first, as zigzag varints `x, y, h` in whole pixels,
+//! deltas from the same place in the list of the last frame that had it.
 //! Versions 1 (no face places), 2 (no fit) and 3 (no moles) are not read: such an analysis is made
 //! again.
 
 use effectcraft_track::roto::rle::{base64_decode, base64_encode};
 
+use super::super::faces::{ClipFaces, Face, MAX_OTHERS, MAX_PEOPLE, Scene};
 use super::patch::{MAX_PLACES, MIN_AMOUNT, Patch};
 
 const MAGIC: &[u8; 3] = b"SRH";
@@ -44,13 +50,15 @@ pub const MAX_HALF: usize = 255;
 /// text at 6 bytes a place and 16 a fitted frame (real ones take about 4 and 8) plus the shapes,
 /// in base64: about 230 MB. A project's text past them is not decoded.
 const MAX_FRAMES: usize = super::MAX_CLIP_FRAMES;
-const MAX_SPOTS: usize = super::MAX_SPOTS + super::MAX_MANUAL;
-const MAX_TOTAL_PLACES: usize = MAX_SPOTS * MAX_FRAMES;
+const MAX_SPOTS: usize = MAX_PEOPLE * super::MAX_SPOTS + super::MAX_MANUAL;
+/// (of one person: several with every spot in every frame of the longest clip are no real analysis)
+const MAX_TOTAL_PLACES: usize = (super::MAX_SPOTS + super::MAX_MANUAL) * MAX_FRAMES;
 const MAX_SIDE: u64 = 1 << 20;
 /// Largest stored position or radius, in steps ([`POS_Q`] per pixel): 64 frame sides.
 const MAX_POS: i64 = (MAX_SIDE as i64) * 64;
-/// Largest face-surface coordinate and radius, in 1/8 UV pixels (the layout is at most 4096 wide).
-const MAX_UV: u64 = 4096 * 8;
+/// Largest face-surface coordinate and radius, in 1/8 UV pixels (a layout is at most 4096 wide, and
+/// every person has one beside the last person's: [`super::person_u`]).
+const MAX_UV: u64 = 8192 * 8;
 const FLAG_MANUAL: u64 = 1;
 const FLAG_KEEP: u64 = 2;
 const FLAG_PENDING: u64 = 4;
@@ -240,6 +248,9 @@ pub struct HealTracks {
     pub frames: usize,
     /// In candidate order (the healing priority).
     pub spots: Vec<HealSpot>,
+    /// The people retouched and where their faces and the others are, in a clip that shows several
+    /// at once (empty: it does not).
+    pub faces: Vec<ClipFaces>,
 }
 
 impl HealTracks {
@@ -271,7 +282,7 @@ impl HealTracks {
     /// The patches of frame `i` (see `patch`) in a buffer holding the analysed frame scaled by `k`
     /// per axis and shifted by `offset`: `x' = (x + 0.5)·kx + offset − 0.5`, `m' = diag(kx, ky)·m`.
     /// Every spot `keep` leaves on whose fit heals frame `i` with more than [`MIN_AMOUNT`] once
-    /// times `amount` (Blemishes 0..1), in priority order, at most [`MAX_PLACES`]. A spot without a
+    /// times `amount` (Blemishes 0..1), in priority order, at most [`MAX_PLACES`] a person. A spot without a
     /// fit, or left alone, gives none.
     pub fn patches(&self, i: usize, amount: f32, k: [f64; 2], offset: [f64; 2], keep: impl Fn(&HealSpot) -> bool) -> Vec<Patch> {
         let [kx, ky] = k;
@@ -295,7 +306,7 @@ impl HealTracks {
                     k: ((kx + ky) / 2.0) as f32,
                 })
             })
-            .take(MAX_PLACES)
+            .take(MAX_PLACES * self.faces.len().max(1))
             .collect()
     }
 
@@ -355,6 +366,9 @@ impl HealTracks {
             }
             put_fit(&mut b, s.fit.as_ref());
         }
+        for person in &self.faces {
+            put_faces(&mut b, person);
+        }
         base64_encode(&b)
     }
 
@@ -393,7 +407,11 @@ impl HealTracks {
             }
             spots.push(s);
         }
-        (r.at == b.len()).then_some(HealTracks { start, frame_duration, size: [w as u32, h as u32], frames, spots })
+        let mut faces = Vec::new();
+        while r.at < b.len() && faces.len() < MAX_PEOPLE {
+            faces.push(r.faces(frames)?);
+        }
+        (r.at == b.len()).then_some(HealTracks { start, frame_duration, size: [w as u32, h as u32], frames, spots, faces })
     }
 }
 
@@ -463,6 +481,24 @@ fn put_fit(b: &mut Vec<u8>, fit: Option<&SpotFit>) {
     }
 }
 
+fn put_faces(b: &mut Vec<u8>, faces: &ClipFaces) {
+    let mut last = [[0i64; 3]; MAX_OTHERS + 1];
+    for f in &faces.frames {
+        let Some(s) = f else {
+            put(b, 0);
+            continue;
+        };
+        put(b, 2 * s.others.len().min(MAX_OTHERS) as u64 + 2 + u64::from(s.seen));
+        for (f, l) in std::iter::once(&s.chosen).chain(&s.others).zip(&mut last) {
+            let q = [f.x, f.y, f.h].map(|v| v.round() as i64);
+            for (v, o) in q.iter().zip(*l) {
+                put(b, zig(v - o));
+            }
+            *l = q;
+        }
+    }
+}
+
 fn zig(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64
 }
@@ -494,6 +530,32 @@ impl Reader<'_> {
             }
         }
         None
+    }
+
+    fn faces(&mut self, frames: usize) -> Option<ClipFaces> {
+        let mut last = [[0i64; 3]; MAX_OTHERS + 1];
+        let mut out = Vec::new();
+        for _ in 0..frames {
+            let tag = self.var()?;
+            if tag == 0 {
+                out.push(None);
+                continue;
+            }
+            let n = usize::try_from(tag / 2).ok()?;
+            let mut all = Vec::new();
+            for l in last.get_mut(..n)? {
+                for v in l.iter_mut() {
+                    *v = v.checked_add(unzig(self.var()?)).filter(|v| v.unsigned_abs() <= MAX_POS as u64)?;
+                }
+                all.push(Face { x: l[0] as f32, y: l[1] as f32, h: l[2] as f32 });
+            }
+            if all.is_empty() || all.iter().any(|f| f.h < 1.0) {
+                return None;
+            }
+            let chosen = all.remove(0);
+            out.push(Some(Scene { chosen, seen: tag % 2 == 1, others: all }));
+        }
+        Some(ClipFaces { frames: out })
     }
 
     fn spot(&mut self, frames: usize) -> Option<HealSpot> {

@@ -170,7 +170,7 @@ fn analysed_face_with(s: &mut Session, mole: bool) -> (u64, u64, u64) {
         let fit = SpotFit { runs: SpotFit::healed(fit.half.into(), fit.shape.clone(), fit.grain, fit.skin, &places).unwrap().runs, ..fit };
         spots.push(HealSpot { keep: true, fit: Some(fit), ..HealSpot::from_dense(1, &at(250.0, 180.0)).on_face(false, [600.0, 300.0, 10.0]) });
     }
-    let tracks = HealTracks { start: 0.0, frame_duration: 0.04, size: [320, 240], frames: 50, spots };
+    let tracks = HealTracks { faces: Default::default(), start: 0.0, frame_duration: 0.04, size: [320, 240], frames: 50, spots };
     let key = effectcraft_engine::skin_spots::spots_key(&s.project, cid, s.project.comp(cid).unwrap().layer(lid).unwrap(), uid).unwrap();
     s.edit("tracks", None, |p, _| {
         let g = p.comp_mut(cid).unwrap().layer_mut(lid).unwrap().props.find_group_mut(uid).unwrap();
@@ -461,4 +461,75 @@ fn edit_spots_works_on_the_viewers_comp() {
     assert!(app.ui.status.is_empty(), "{}", app.ui.status);
     let r = app.session.execute("skin.spots", json!({"comp": skin_comp, "layer": layer, "effect": uid})).unwrap();
     assert_eq!(r["spots"][1]["enabled"], false, "{r}");
+}
+
+/// Edit Spots on a clip that shows two faces: both are outlined. A click on a retouched face
+/// adds a spot, one on someone left in the background does nothing. With Ctrl it asks for that face
+/// alone (here refused: the fake networks find no face), and on the only one for every face again.
+#[test]
+fn edit_spots_chooses_between_two_faces() {
+    const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    use skin_retouch::faces::{ClipFaces, Face, Scene};
+    let _slot = hold_slot();
+    skin_retouch::set_models(None, Some(Arc::new(AllSkin(0))));
+    let mut s = Session::default();
+    let (_, layer, uid) = analysed_face(&mut s);
+    let cid = s.active_comp_id().unwrap();
+    s.edit("faces", None, |p, _| {
+        let g = p.comp_mut(cid).unwrap().layer_mut(effectcraft_engine::project::LayerId(layer)).unwrap().props.find_group_mut(uid).unwrap();
+        let v = &mut g.get_mut(skin_retouch::SPOTS).unwrap().value;
+        let effectcraft_engine::keyframe::Value::Str(text) = v else { panic!("no text") };
+        let mut t = skin_retouch::spots::HealTracks::decode(text).unwrap();
+        let scene = Scene { chosen: Face { x: 100.0, y: 120.0, h: 100.0 }, seen: true, others: vec![Face { x: 250.0, y: 120.0, h: 100.0 }] };
+        t.faces = vec![ClipFaces { frames: vec![Some(scene); 50] }];
+        *text = t.encode();
+        Ok(())
+    })
+    .unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(move |_| EffectcraftApp::new(s));
+    h.state_mut().show_panel(PanelKind::EffectControls);
+    h.run_steps(3);
+    click(&mut h, &format!("effectControls.skin.{uid}.editSpots"));
+    let (mine, other) = (rect(&h, &format!("viewer.skinSpots.{uid}.face.0")), rect(&h, &format!("viewer.skinSpots.{uid}.face.alone.0")));
+    assert!(mine.max.x < other.min.x && (mine.width() - other.width()).abs() < 1.0, "{mine:?} {other:?}");
+    let hover = |h: &mut Harness<'_, EffectcraftApp>, p: egui::Pos2| {
+        h.input_mut().events.push(Event::PointerMoved(p));
+        h.run_steps(2);
+        h.state().auto.find(&format!("viewer.skinSpots.{uid}")).map(|e| e.label.clone()).unwrap_or_default()
+    };
+    assert_eq!(hover(&mut h, mine.center()), "Click: heal this place");
+    assert!(hover(&mut h, other.center()).starts_with("In the background, left as it is"));
+    let steps = h.state().session.history.undo.len();
+    click_at(&mut h, other.center());
+    assert_eq!(h.state().session.history.undo.len(), steps);
+    click_with(&mut h, other.center(), CTRL);
+    assert!(h.state().ui.status.contains("face was found at this place"), "{}", h.state().ui.status);
+    assert_eq!(h.state().session.history.undo.len(), steps);
+    let ctrl = |h: &mut Harness<'_, EffectcraftApp>, on: bool| {
+        h.input_mut().events.push(Event::ModifiersChanged(if on { CTRL } else { Modifiers::NONE }));
+        h.run_steps(1);
+    };
+    ctrl(&mut h, true);
+    assert_eq!(hover(&mut h, mine.center()), "Ctrl+click: retouch this face alone");
+    // Chosen by hand (the analysis put back as it was), the same click goes back to every face.
+    {
+        let s = &mut h.state_mut().session;
+        let p = Arc::make_mut(&mut s.project);
+        let g = p.comp_mut(cid).unwrap().layer_mut(effectcraft_engine::project::LayerId(layer)).unwrap().props.find_group_mut(uid).unwrap();
+        g.get_mut(skin_retouch::FACES).unwrap().value = effectcraft_engine::keyframe::Value::Str("0,100,120,100".into());
+        s.revision += 1;
+    }
+    assert_eq!(hover(&mut h, mine.center()), "Ctrl+click: retouch every face again");
+    ctrl(&mut h, false);
+    assert_eq!(hover(&mut h, other.center()), "Another face, left as it is · Click: retouch this face instead");
+    // Off every known face Ctrl adds no spot.
+    let steps = h.state().session.history.undo.len();
+    click_with(&mut h, egui::pos2(mine.center().x, mine.max.y + 0.4 * mine.height()), CTRL);
+    assert_eq!(h.state().session.history.undo.len(), steps);
+    click_with(&mut h, mine.center(), CTRL);
+    assert!(h.state().ui.status.contains("Every face is retouched again"), "{}", h.state().ui.status);
+    ctrl(&mut h, false);
 }

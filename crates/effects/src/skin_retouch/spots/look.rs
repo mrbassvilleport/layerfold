@@ -16,7 +16,11 @@
 use effectcraft_raster::Image;
 use effectcraft_segment::selfie::SkinClasses;
 
-use super::super::{BLOB_AGREES, Eyes, FrameLook, Installed, agrees, blob, face_height, frame_size, models, network_rgb, roi_around, segment};
+use super::super::faces::{Face, Scene};
+use super::super::{
+    BLOB_AGREES, Eyes, FrameLook, Installed, agrees, blob, face_height, faces_with, frame_size, is_chosen, look_chosen, models, network_rgb, roi_around,
+    segment,
+};
 
 /// The starting face height over the square root of the face-skin area, and how fast the
 /// measured ratio and the area-based face height are followed.
@@ -29,11 +33,15 @@ const H_RATE: f64 = 0.15;
 /// hair over the face bring its score to nothing with the features still in place), of the skin's
 /// size. Good enough to carry a hand-made spot, whose place the picture then confirms
 /// ([`HandFitter`](super::HandFitter)). Empty: none.
-pub fn late_mesh(img: &Image, working_linear: bool, r: &super::FrameRecord) -> Vec<[f32; 2]> {
+/// `scene`: the frame's faces, when the clip shows several.
+pub fn late_mesh(img: &Image, working_linear: bool, r: &super::FrameRecord, scene: Option<&Scene>) -> Vec<[f32; 2]> {
     let (face, Some(skin)) = models() else { return Vec::new() };
     let Some((w, h, n)) = frame_size(img) else { return Vec::new() };
     let rgb = network_rgb(img, working_linear, n);
-    late_mesh_with(&Installed { face, skin }, &rgb, w, h, r.roi, f64::from(r.face_h)).map(|m| m.iter().map(|p| [p[0], p[1]]).collect()).unwrap_or_default()
+    late_mesh_with(&Installed { face, skin }, &rgb, w, h, r.roi, f64::from(r.face_h))
+        .filter(|m| is_chosen(scene, m, w, h))
+        .map(|m| m.iter().map(|p| [p[0], p[1]]).collect())
+        .unwrap_or_default()
 }
 
 pub(in crate::skin_retouch) fn late_mesh_with(eyes: &dyn Eyes, rgb: &[[f32; 3]], w: usize, h: usize, roi: [usize; 4], face_h: f64) -> Option<Vec<[f32; 3]>> {
@@ -73,6 +81,34 @@ impl ClipLook {
         let rgb = network_rgb(img, working_linear, n);
         let got = self.look_with(&eyes, &rgb, w, h);
         Some((rgb, got))
+    }
+
+    /// What the installed models see in the next frame, given as [`pixels`](Self::pixels): the chosen
+    /// face of `scene` when the clip shows several, else the frame's.
+    pub fn see(&mut self, rgb: &[[f32; 3]], w: usize, h: usize, scene: Option<&Scene>) -> Option<FrameLook> {
+        let (face, skin) = models();
+        let eyes = Installed { face, skin: skin? };
+        match scene {
+            Some(scene) => self.chosen_with(&eyes, rgb, w, h, scene),
+            None => self.look_with(&eyes, rgb, w, h),
+        }
+    }
+
+    /// The places of the faces in the frame [`look`](Self::look) has just given the pixels of,
+    /// `seen` being what it saw (its mesh is not looked for again); `expected`: where faces were
+    /// a moment ago.
+    pub fn faces(rgb: &[[f32; 3]], w: usize, h: usize, seen: Option<&FrameLook>, expected: &[Face]) -> Vec<Face> {
+        let (face, Some(skin)) = models() else { return Vec::new() };
+        faces_with(&Installed { face, skin }, rgb, w, h, seen.and_then(|l| l.mesh.as_deref()), expected)
+    }
+
+    pub(in crate::skin_retouch) fn chosen_with(&mut self, eyes: &dyn Eyes, rgb: &[[f32; 3]], w: usize, h: usize, scene: &Scene) -> Option<FrameLook> {
+        let mine = |m: &Vec<[f32; 3]>| is_chosen(Some(scene), m, w, h);
+        let followed = self.mesh.as_ref().and_then(|prev| eyes.follow(rgb, w, h, prev)).filter(mine);
+        self.mesh = followed.or_else(|| eyes.mesh_at(rgb, w, h, &scene.chosen).filter(mine));
+        let look = look_chosen(eyes, rgb, w, h, scene, self.mesh.clone())?;
+        self.prev = blob(&look.classes, look.roi).map(|(x, y, _)| ([x, y], look.face_h));
+        Some(look)
     }
 
     /// A frame's straight sRGB-encoded 0..1 pixels as [`look`](Self::look) gives them, without the

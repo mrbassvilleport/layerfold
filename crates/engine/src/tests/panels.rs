@@ -586,6 +586,8 @@ fn folder_lock_blocks_analyses_mattes_inserts_and_deletes() {
         ("skin.spot.add", json!({"layer": clip.0, "u": 500, "v": 400})),
         ("skin.spot.set", json!({"layer": clip.0, "index": 0, "enabled": false})),
         ("skin.spot.remove", json!({"layer": clip.0, "index": 0})),
+        ("skin.face.choose", json!({"layer": clip.0, "x": 10, "y": 10})),
+        ("skin.face.reset", json!({"layer": clip.0})),
         ("track.mask", json!({"layer": clip.0, "wait": true})),
         ("roto.propagate", json!({"layer": clip.0, "wait": true})),
         ("roto.freeze", json!({"layer": clip.0, "wait": true})),

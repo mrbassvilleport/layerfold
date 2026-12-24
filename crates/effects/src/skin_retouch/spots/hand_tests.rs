@@ -151,7 +151,7 @@ fn a_click_and_a_pending_spot_go_through_the_project() {
 
     let fit = SpotFit::healed(2, vec![true; 25], [1.0, 0.0], [120.0, 128.0, 128.0], &[None, Some([9.0, 9.0, 1.0, 0.0, 0.0, 1.0, 1.0]), None]).unwrap();
     let h = HealSpot { pending: true, fit: Some(fit), ..HealSpot::from_dense(0, &[None, Some([9.0, 9.0, 2.0, 1.0]), None]).on_face(true, spot.uv()) };
-    let t = HealTracks { start: 0.0, frame_duration: 0.04, size: [64, 64], frames: 3, spots: vec![h] };
+    let t = HealTracks { faces: Default::default(), start: 0.0, frame_duration: 0.04, size: [64, 64], frames: 3, spots: vec![h] };
     assert_eq!(HealTracks::decode(&t.encode()), Some(t.clone()));
     // Healed already, and still to be followed.
     let one = SpotChoices { manual: vec![spot], ..Default::default() };

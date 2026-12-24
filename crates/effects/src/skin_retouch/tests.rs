@@ -291,7 +291,7 @@ fn an_unsure_mesh_still_keeps_the_eyes_out() {
     let see = |unsure: Option<Vec<[f32; 3]>>| {
         let f = Fake { unsure, ..Fake::new(None) };
         // The clip analysis follows blemishes by the mesh, so it never gets an unsure one.
-        assert!(look_with(&f, &network_rgb(&img, false, w * h), w, h).unwrap().mesh.is_none());
+        assert!(look_with(&f, &network_rgb(&img, false, w * h), w, h, None).unwrap().mesh.is_none());
         portrait_with(&f, &img, false).unwrap()
     };
     let none = see(None);
@@ -338,6 +338,32 @@ fn the_look_scales_with_the_picture() {
     assert_eq!(b.2, 2.0 * a.2);
     assert!(b.1.abs_diff(2 * a.1) <= 1, "{changes:?}");
     assert!(a.0 > 1e-3 && (b.0 / a.0 - 1.0).abs() < 0.15, "{changes:?}");
+}
+
+#[test]
+fn every_face_of_a_frame_is_retouched_and_only_those() {
+    // Two faces side by side: each retouched alone changes its own half, both together both.
+    let one = portrait_frame(120, 120, 1.0);
+    let dot = |x: usize, y: usize| gauss_at((x % 120) as f32, y as f32, 45.0, 55.0, 1.8);
+    let img = image(240, 120, |x, y| spot_on(straight(one.get((x % 120) as i64, y as i64)), dot(x, y)));
+    let f = |x: f32| Face { x, y: 60.0, h: 70.0 };
+    let scene = |mine: f32, other: f32| Scene { chosen: f(mine), seen: true, others: vec![f(other)] };
+    let changed = |scenes: Vec<Scene>, k: f32| {
+        let fake = Fake::new(None);
+        let out = render_heal(&fake, buf(img.clone()), k, false, &FrameHealing { amount: 1.0, scenes, ..FrameHealing::default() }).img;
+        let half = |from: i64| (0..120i64).flat_map(|y| (from..from + 120).map(move |x| (x, y))).filter(|(x, y)| out.get(*x, *y) != img.get(*x, *y)).count();
+        ([half(0), half(120)], out)
+    };
+    for k in [0.0, 1.0] {
+        let (left, a) = changed(vec![scene(60.0, 180.0)], k);
+        let (right, b) = changed(vec![scene(180.0, 60.0)], k);
+        let (both, c) = changed(vec![scene(60.0, 180.0), scene(180.0, 60.0)], k);
+        assert!(left[0] > 9 && left[1] == 0 && right[0] == 0 && right[1] > 9, "k {k}: {left:?} {right:?}");
+        assert_eq!(both, [left[0], right[1]]);
+        for (x, y) in [(45, 55), (60, 60), (165, 55), (180, 60)] {
+            assert_eq!(c.get(x, y), if x < 120 { a.get(x, y) } else { b.get(x, y) }, "k {k} ({x}, {y})");
+        }
+    }
 }
 
 #[test]
@@ -519,7 +545,15 @@ fn fitted(s: spots::HealSpot, x: f32, y: f32, r: f32, amount: f32, frames: usize
 /// Tracks of one fitted spot held at `(x, y, r)` for `frames` frames of a `w × h` clip at 30 fps.
 fn tracks(w: u32, h: u32, frames: usize, x: f32, y: f32, r: f32) -> String {
     let spot = spots::HealSpot { index: 2, runs: vec![(0, vec![[x, y, r, 1.0]; frames])], ..Default::default() };
-    spots::HealTracks { start: 0.0, frame_duration: 1.0 / 30.0, size: [w, h], frames, spots: vec![fitted(spot, x, y, r, 1.0, frames)] }.encode()
+    spots::HealTracks {
+        faces: Default::default(),
+        start: 0.0,
+        frame_duration: 1.0 / 30.0,
+        size: [w, h],
+        frames,
+        spots: vec![fitted(spot, x, y, r, 1.0, frames)],
+    }
+    .encode()
 }
 
 fn heal_params(strength: f64, blemishes: Option<f64>, spots: &str) -> Params {
@@ -598,6 +632,7 @@ fn switched_off_and_removed_spots_are_not_healed() {
     // A hand-made spot's tracks heal only while it is in the list and switched on, whatever the
     // Blemishes slider says about the rest (it scales them all).
     let hand = spots::HealTracks {
+        faces: Default::default(),
         start: 0.0,
         frame_duration: 1.0 / 30.0,
         size: [w as u32, h as u32],
@@ -615,6 +650,7 @@ fn switched_off_and_removed_spots_are_not_healed() {
     let bare = spots::HealSpot { index: 2, runs: vec![(0, vec![[70.3, 90.6, 4.0, 1.0]; 5])], ..Default::default() };
     for fit in [None, Some(spots::SpotFit::left_alone(spots::LeftAlone::Edge))] {
         let t = spots::HealTracks {
+            faces: Default::default(),
             start: 0.0,
             frame_duration: 1.0 / 30.0,
             size: [w as u32, h as u32],
@@ -731,6 +767,7 @@ fn absurd_tracks_do_not_panic() {
     let img = marked(64, 64, 30.0, 30.0);
     let fake = Fake::new(None);
     let many = spots::HealTracks {
+        faces: Default::default(),
         start: 0.0,
         frame_duration: 1.0 / 30.0,
         size: [64, 64],
@@ -743,6 +780,7 @@ fn absurd_tracks_do_not_panic() {
             .collect(),
     };
     let weird = |size: [u32; 2], p: [f32; 4], fd: f64| spots::HealTracks {
+        faces: Default::default(),
         start: 0.0,
         frame_duration: fd,
         size,
@@ -882,8 +920,15 @@ fn kept_spots_keep_their_mark() {
     assert!(h.keep.is_empty() && h.patches.len() == 1);
     // A hand-made spot switched off is kept too; removed from the list, it is skin like any other.
     let spot = spots::HealSpot::from_dense(0, &[Some([a.0, a.1, 3.0, 1.0]); 5]).on_face(true, [500.0, 400.0, 6.0]);
-    let hand =
-        spots::HealTracks { start: 0.0, frame_duration: 1.0 / 30.0, size: [256, 256], frames: 5, spots: vec![fitted(spot, a.0, a.1, 3.0, 1.0, 5)] }.encode();
+    let hand = spots::HealTracks {
+        faces: Default::default(),
+        start: 0.0,
+        frame_duration: 1.0 / 30.0,
+        size: [256, 256],
+        frames: 5,
+        spots: vec![fitted(spot, a.0, a.1, 3.0, 1.0, 5)],
+    }
+    .encode();
     let (h, out) = run(&hand, "500,400,6,off", "");
     assert!(h.patches.is_empty() && h.keep.len() == 1 && kept(&out) && softened(&out, b), "{h:?}");
     let (h, out) = run(&hand, "", "");
@@ -896,8 +941,15 @@ fn a_mole_is_kept_until_the_user_heals_it() {
     let img = dotted(&[a, b]);
     let fake = Fake::new(Some(low_mesh()));
     let mole = spots::HealSpot { keep: true, ..spots::HealSpot::from_dense(1, &[Some([a.0, a.1, 3.0, 1.0]); 5]).on_face(false, [300.0, 200.0, 6.0]) };
-    let text =
-        spots::HealTracks { start: 0.0, frame_duration: 1.0 / 30.0, size: [256, 256], frames: 5, spots: vec![fitted(mole, a.0, a.1, 3.0, 1.0, 5)] }.encode();
+    let text = spots::HealTracks {
+        faces: Default::default(),
+        start: 0.0,
+        frame_duration: 1.0 / 30.0,
+        size: [256, 256],
+        frames: 5,
+        spots: vec![fitted(mole, a.0, a.1, 3.0, 1.0, 5)],
+    }
+    .encode();
     let run = |off: &str| {
         let mut p = heal_params(0.0, Some(100.0), &text);
         p.values.insert(SPOTS_OFF.to_string(), Value::Str(off.to_string()));
@@ -912,7 +964,7 @@ fn a_mole_is_kept_until_the_user_heals_it() {
     // A track fading as the mark turns away keeps it whole down to KEEP_FULL, then fades with it.
     for (alpha, want) in [(0.45f32, 1.0f32), (KEEP_FULL / 2.0, 0.5)] {
         let s = spots::HealSpot { keep: true, ..spots::HealSpot::from_dense(1, &[Some([a.0, a.1, 3.0, alpha]); 5]).on_face(false, [300.0, 200.0, 6.0]) };
-        let t = spots::HealTracks { start: 0.0, frame_duration: 1.0 / 30.0, size: [256, 256], frames: 5, spots: vec![s] }.encode();
+        let t = spots::HealTracks { faces: Default::default(), start: 0.0, frame_duration: 1.0 / 30.0, size: [256, 256], frames: 5, spots: vec![s] }.encode();
         let h = healing_for(&heal_params(0.0, Some(100.0), &t), [256.0, 256.0], &buf(img.clone()), 0.0);
         assert!(h.keep.len() == 1 && (h.keep[0].a - want).abs() < 0.02, "{alpha}: {h:?}");
     }

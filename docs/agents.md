@@ -589,7 +589,8 @@ followed spots kept by default because they look like moles), `spotIndices`,
 the followed blemishes there; `skin.spots` says which are healed and where exactly). `skin.cancel` stops it without writing anything (`jobs.cancel {job: "skin"}` too): its
 `progress.cancelled` is set at once, but `running` stays true until the worker has noticed and
 stopped (usually within about a second; on a slow machine or a long clip it can take longer), and until then
-`skin.analyze` for another instance answers that an analysis is already running.
+`skin.analyze` for another instance answers that an analysis is already running; with `wait` it waits
+for that one first (or stops it, if an edit has made its result useless).
 Asking again for the instance being analysed returns its job (with `wait`, once it has ended);
 another instance waits for it to end. The analysis is stored in the effect's hidden Spots parameter
 (saved with the project, which it marks modified). It is no undo step: the history holds the
@@ -672,6 +673,27 @@ done again once the group is unlocked. An atomic `batch` that fails does not tak
 written while it ran. `skin.analyze` during a job that only follows hand-made spots stops it and
 makes the full analysis asked for (with `wait`, to the end).
 
+A clip that shows several faces at once is retouched at every one of them by one instance (at most six
+people); someone whose face is under 0.4 of the largest one's height is taken for background and left
+alone. Nothing has to be chosen: `skin.analyze` and render. `skin.faces {layer?, effect?, time?}` lists
+the faces the stored analysis knows at that time (`x, y, height` in layer pixels, `chosen`: retouched, and
+`seen`: false where it is the face's last known place only) and `picks`, how many clicks chose one; the
+list is empty for a clip that shows one face at a time.
+
+`skin.face.choose {layer?, effect?, time?, x, y, wait?}` leaves one person: the face at that layer pixel
+in its shot, and in the other shots the face at the same place, else the most prominent one, or their own
+click. It is one undo step, clears the analysis and queues a new one (`wait`: makes it), and answers
+`changed: false` for the one chosen already. `skin.face.reset` forgets the clicks: everybody is retouched
+again. The first `skin.face.choose` of a session needs `wait: true`: without it it fails while the models
+are still loading. A hand-made spot of a face that is not retouched is kept in the list and followed once
+that face is again. In `skin.spots` the `u` of a spot on the second person's face is 1024 more than on
+the first's, on the third's 2048 more, and so on.
+
+Different amounts for two people take two instances, one face chosen in each, the upper one (`effect: 1`)
+first: a change in it changes what the lower one gets. After a shot that shows only one of them both go on
+with that face, so look at `skin.faces` of both once in every shot, choose again where both have the same
+one, and hold the lower instance's Strength and Blemishes at 0 with Hold keyframes where one is alone.
+
 In the app, Effect Controls' Edit Spots button (`effectControls.skin.<uid>.editSpots`) arms the
 Composition viewer for that instance: it draws a circle at every spot placed on the frame shown
 (`viewer.skinSpots.<uid>.<index>`, labelled `auto` or `manual`, then ` mole` for a mole, ` keep`
@@ -679,7 +701,11 @@ for a kept mark and ` left:<why>` for one the analysis leaves alone, e.g. `auto 
 circles heal, dashed light-blue ones are kept. A click with the Selection tool
 (`viewer.skinSpots.<uid>`, labelled with the hover's hint) on a circle switches the spot between healed
 and kept, with Alt held on a hand-made one removes it, and elsewhere adds one at that point of the
-layer (with Alt held, a kept one: `keep: true`). The list of the clicks
+layer (with Alt held, a kept one: `keep: true`). Where the frame shows several faces they are outlined
+(`viewer.skinSpots.<uid>.face.<n>` the retouched ones, `….face.alone.<n>` the others). A Ctrl+click on
+any leaves that one, and on the only one goes back to every face; while one is chosen, a click on another
+one chooses that instead.
+The list of the clicks
 (`viewer.skinSpots.<uid>.legend`, `open` or `folded`) folds away under the pointer. Errors go to the
 status line. Esc or the button again ends it; Space, the Hand and Zoom tools and the other tools
 keep the viewer's clicks.

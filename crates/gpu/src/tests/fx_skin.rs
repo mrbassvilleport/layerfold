@@ -699,6 +699,7 @@ const FACE_SPOTS: [(f32, f32, f32); 2] = [(70.375, 55.5, 3.5), (92.0, 70.25, 3.0
 
 fn face_tracks() -> String {
     skin_retouch::spots::HealTracks {
+        faces: Default::default(),
         start: 0.0,
         frame_duration: 1.0 / 30.0,
         size: [160, 120],
@@ -753,6 +754,21 @@ fn the_effect_heals_like_the_cpu() {
         assert_eq!(d.over, 0, "{label}: {} pixels over 1e-3 (max {}); worst {:?}", d.over, d.max, d.worst);
         assert!(changed(&img, &out.img) > 10, "{label}: the spots changed");
     }
+    // Two faces in the frame: each smoothed in its own run, the spots of both healed.
+    let two = {
+        use skin_retouch::faces::{ClipFaces, Face, Scene};
+        let f = |x: f32| Face { x, y: 62.0, h: 60.0 };
+        let person = |mine: f32, other: f32| ClipFaces { frames: vec![Some(Scene { chosen: f(mine), seen: true, others: vec![f(other)] }); 4] };
+        let t = skin_retouch::spots::HealTracks::decode(&tracks).expect("tracks");
+        skin_retouch::spots::HealTracks { faces: vec![person(60.0, 100.0), person(100.0, 60.0)], ..t }.encode()
+    };
+    let buf = Buf { img: spotted_face(160, 120), offset: [0.0; 2], scale: 1.0 };
+    let host = Host(buf.clone());
+    let runs = RUNS.load(Ordering::Relaxed);
+    let (cpu, out) = run(&heal_params(80.0, &two), &buf, Some(&host), false);
+    assert_eq!(RUNS.load(Ordering::Relaxed), runs + 2, "two faces: the kernels ran for both");
+    let d = diff(&cpu.img, &out.expect("the GPU runs the effect").img, 1e-3);
+    assert_eq!(d.over, 0, "two faces: {} pixels over 1e-3 (max {}); worst {:?}", d.over, d.max, d.worst);
     // Strength 0 and Blemishes 0: a pass-through without kernels, tracks or not.
     let buf = Buf { img: spotted_face(160, 120), offset: [0.0; 2], scale: 1.0 };
     let host = Host(buf.clone());

@@ -15,6 +15,7 @@
 //! layer time (seconds) and layer pixel clicked, where its patch sits exactly. A reader skips entries it cannot use and repeated entries, and keeps at most
 //! [`MAX_MANUAL`] / [`MAX_OFF`] of them, so a hand-edited project cannot make the lists unbounded.
 
+use super::super::faces::MAX_PEOPLE;
 use super::heal::{HealSpot, HealTracks, LeftAlone, uv_round};
 use super::{MAX_MANUAL, MAX_MOLES, MAX_SPOTS, UV_SIZE};
 
@@ -27,9 +28,11 @@ pub const MAX_HEAL: usize = 2 * MAX_MOLES;
 /// Longest text read (a full list takes about 1 KB).
 const MAX_TEXT: usize = 16 << 10;
 /// Largest radius and coordinate accepted, UV pixels. A place off the canonical layout could never
-/// be followed: every place on it (a click's, a candidate's) is within [`UV_SIZE`].
+/// be followed: every place on it (a click's, a candidate's) is within [`UV_SIZE`], on the layout of
+/// its person ([`person_u`](super::person_u)).
 const MAX_R: f32 = 256.0;
 const MAX_UV: f32 = UV_SIZE as f32;
+const MAX_U: f32 = (MAX_PEOPLE * UV_SIZE) as f32;
 /// A hand-made spot's tracks carry its own rounded place: anything closer is the same spot.
 const SAME_MANUAL: f32 = 1.0 / 16.0;
 
@@ -68,7 +71,7 @@ impl ManualSpot {
     pub fn new(u: f32, v: f32, r: f32) -> Option<ManualSpot> {
         let ok = |x: f32, hi: f32| x.is_finite() && x >= 0.0 && x <= hi;
         // Checked before rounding: the rounding maps what it cannot hold to 0.
-        let fits = ok(u, MAX_UV) && ok(v, MAX_UV) && ok(r, MAX_R);
+        let fits = ok(u, MAX_U) && ok(v, MAX_UV) && ok(r, MAX_R);
         let (u, v, r) = (uv_round(u), uv_round(v), uv_round(r));
         (fits && r > 0.0).then_some(ManualSpot { u, v, r, enabled: true, click: None })
     }

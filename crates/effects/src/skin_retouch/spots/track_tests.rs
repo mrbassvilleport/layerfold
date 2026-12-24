@@ -341,7 +341,7 @@ fn places_the_text_cannot_hold_are_dropped_not_stored() {
     let places = [Some([lim, -lim, lim, 1.0]), Some([lim + 1.0, 5.0, 3.0, 1.0]), Some([5.0, -lim - 1.0, 3.0, 1.0]), Some([5.0, 5.0, 3.0, 1.0])];
     let spot = HealSpot::from_dense(0, &places);
     assert_eq!(spot.runs, vec![(0, vec![[lim, -lim, lim, 1.0]]), (3, vec![[5.0, 5.0, 3.0, 1.0]])]);
-    let t = HealTracks { start: 0.0, frame_duration: 0.04, size: [1080, 1920], frames: 4, spots: vec![spot] };
+    let t = HealTracks { faces: Default::default(), start: 0.0, frame_duration: 0.04, size: [1080, 1920], frames: 4, spots: vec![spot] };
     assert_eq!(HealTracks::decode(&t.encode()), Some(t));
 }
 
@@ -360,7 +360,7 @@ fn sample_tracks() -> HealTracks {
             .collect()
     };
     let spots = (0..3).map(|k| HealSpot::from_dense(k * 2, &places(k))).collect();
-    HealTracks { start: 1.25, frame_duration: 1.0 / 59.94, size: [1080, 1920], frames: 300, spots }
+    HealTracks { faces: Default::default(), start: 1.25, frame_duration: 1.0 / 59.94, size: [1080, 1920], frames: 300, spots }
 }
 
 #[test]
@@ -689,7 +689,14 @@ fn a_switched_off_spot_stays_off_after_a_new_analysis() {
     c.manual.push(m);
     let tracked = spot(0, true, m.uv());
     assert!(c.enabled(&tracked));
-    let t = HealTracks { start: 0.0, frame_duration: 0.04, size: [64, 64], frames: 1, spots: vec![tracked.clone(), again.clone(), other.clone()] };
+    let t = HealTracks {
+        faces: Default::default(),
+        start: 0.0,
+        frame_duration: 0.04,
+        size: [64, 64],
+        frames: 1,
+        spots: vec![tracked.clone(), again.clone(), other.clone()],
+    };
     let listed = list_spots(Some(&t), &c);
     assert_eq!(
         listed.iter().map(|e| (e.manual, e.enabled, e.track)).collect::<Vec<_>>(),
@@ -742,7 +749,14 @@ fn choices_of_ordinary_spots_moles_and_hand_made_ones() {
     let swapped = [HealSpot { keep: true, ..ordinary.clone() }, HealSpot { keep: false, ..mole.clone() }];
     assert_eq!(swapped.each_ref().map(|s| (c.enabled(s), c.kept(s))), [(false, true), (true, false)]);
     assert_eq!(SpotChoices::decode(&c.manual_text(), &c.off_text()), c);
-    let t = HealTracks { start: 0.0, frame_duration: 0.04, size: [64, 64], frames: 1, spots: vec![hand.clone(), ordinary.clone(), mole.clone()] };
+    let t = HealTracks {
+        faces: Default::default(),
+        start: 0.0,
+        frame_duration: 0.04,
+        size: [64, 64],
+        frames: 1,
+        spots: vec![hand.clone(), ordinary.clone(), mole.clone()],
+    };
     assert_eq!(
         list_spots(Some(&t), &c).iter().map(|e| (e.manual, e.mole, e.enabled)).collect::<Vec<_>>(),
         vec![(true, false, false), (false, false, false), (false, true, true)]
@@ -757,4 +771,17 @@ fn choices_of_ordinary_spots_moles_and_hand_made_ones() {
     // A hand-made spot removed from the list is neither healed nor kept.
     c.manual.clear();
     assert_eq!(state(&c)[2], (false, false));
+}
+
+#[test]
+fn a_clips_faces_survive_the_text() {
+    use super::super::faces::{ClipFaces, Face, Scene};
+    let f = |x: f32| Face { x, y: 300.0, h: 220.0 };
+    let one = |i: usize| Scene { chosen: f(100.0 + i as f32), seen: i != 2, others: if i == 1 { vec![] } else { vec![f(900.0), f(1500.0 - i as f32)] } };
+    let frames: Vec<_> = (0..300).map(|i| (i != 5).then(|| one(i))).collect();
+    let t = HealTracks { faces: vec![ClipFaces { frames: frames.clone() }, ClipFaces { frames }], ..sample_tracks() };
+    assert_eq!(HealTracks::decode(&t.encode()), Some(t.clone()));
+    // Cut short: unreadable, not a clip without faces.
+    let b = base64_decode(&t.encode()).unwrap();
+    assert!(HealTracks::decode(&base64_encode(&b[..b.len() - 4])).is_none());
 }

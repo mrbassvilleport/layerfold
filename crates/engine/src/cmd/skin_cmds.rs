@@ -4,14 +4,14 @@
 //! The spot commands are what a viewer overlay and an agent both work with: `skin.spots` gives
 //! every spot's index and place at a time, the others take that index.
 
-use effectcraft_effects::skin_retouch::spots::{HealTracks, LeftAlone, MAX_MANUAL, ManualSpot, UV_SIZE, UvMap, list_spots, same_mark};
-use effectcraft_effects::skin_retouch::{self, SPOTS, SPOTS_MANUAL, SPOTS_OFF};
+use effectcraft_effects::skin_retouch::spots::{HealTracks, LeftAlone, MAX_MANUAL, ManualSpot, UV_SIZE, UvMap, list_spots, person_of, same_mark};
+use effectcraft_effects::skin_retouch::{self, FACES, SPOTS, SPOTS_MANUAL, SPOTS_OFF, faces};
 use effectcraft_project::{ItemId, Layer, LayerId, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, b_p, bad, f_p, has_comp};
-use crate::skin_spots::{choices_of, is_skin, str_of, untracked};
+use crate::skin_spots::{choices_of, is_skin, picks_of, str_of, untracked};
 use crate::{EngineError, Result, Session, cmd, query};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -55,6 +55,30 @@ pub fn specs() -> Vec<CommandSpec> {
             "{layer?, effect?, index, enabled} — any spot of skin.spots: enabled true heals it, false keeps it (the retouch leaves it alone); a mole is kept by default",
             has_comp,
             spot_set
+        ),
+        query!(
+            "skin.faces",
+            "Skin Retouch Faces",
+            "{layer?, effect?, time?: comp seconds} — in a clip that shows several faces at once: the faces at that time (x, y, height in layer px; chosen: the retouch works on it, on every one unless one was chosen by hand; seen: false where it is only the face's last known place), and picks, how many clicks chose one. No faces: the clip shows one at a time, or is not analysed yet",
+            faces_list
+        ),
+        cmd!(
+            "skin.face.choose",
+            "Choose Face",
+            [],
+            None,
+            "{layer?, effect?, time?: comp seconds, x, y: layer px of a face on that frame, wait?} — the retouch works on this face alone in its shot, and on the same place's face or the most prominent one in the others, instead of on every face; the clip is analysed again",
+            has_comp,
+            face_choose
+        ),
+        cmd!(
+            "skin.face.reset",
+            "Retouch All Faces",
+            [],
+            None,
+            "{layer?, effect?, wait?} — forget the faces chosen by hand and retouch every one",
+            has_comp,
+            face_reset
         ),
         cmd!("skin.spot.remove", "Remove Blemish", [], None, "{layer?, effect?, index} — a spot made by hand", has_comp, spot_remove),
     ]
@@ -267,6 +291,59 @@ fn spots_list(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"layer": lid.0, "effect": uid, "analyzed": !str_of(g, SPOTS).is_empty(), "frame": frame, "spots": list}))
 }
 
+fn faces_list(s: &mut Session, p: &Value) -> Result<Value> {
+    s.poll_skin(false);
+    let (cid, lid, uid) = skin_p(s, p, "skin.faces")?;
+    let t = time_p(s, p, cid, "skin.faces")?;
+    let picks = picks_of(group(s, cid, lid, uid)?).len();
+    let one = |f: &faces::Face, chosen: bool, seen: bool| json!({"x": f.x, "y": f.y, "height": f.h, "chosen": chosen, "seen": seen});
+    let scenes: Vec<faces::Scene> = s.skin_people((cid, lid, uid), t).into_iter().map(|(_, c)| c).collect();
+    let alone = faces::left_alone(&scenes);
+    let list: Vec<Value> = scenes.iter().map(|c| one(&c.chosen, true, c.seen)).chain(alone.iter().map(|f| one(f, false, true))).collect();
+    Ok(json!({"layer": lid.0, "effect": uid, "faces": list, "picks": picks}))
+}
+
+/// Set the instance's chosen faces (its analysis goes, inside the same step, and is queued).
+fn set_faces(s: &mut Session, p: &Value, label: &str, target: (ItemId, LayerId, Uid), picks: &[faces::FacePick]) -> Result<Value> {
+    let (cid, lid, uid) = target;
+    set_texts(s, label, None, cid, lid, uid, vec![(FACES, faces::encode_picks(picks))])?;
+    if b_p(p, "wait").unwrap_or(false) {
+        return skin_analyze(s, &json!({"comp": cid.0, "layer": lid.0, "effect": uid, "wait": true}));
+    }
+    Ok(json!({"layer": lid.0, "effect": uid, "picks": picks.len(), "changed": true}))
+}
+
+fn face_choose(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "skin.face.choose";
+    let target @ (cid, lid, uid) = skin_p(s, p, CMD)?;
+    super::group_unlocked(s, cid, vec![lid], CMD)?;
+    let (Some(x), Some(y)) = (f_p(p, "x"), f_p(p, "y")) else { return Err(bad(CMD, "x and y (layer pixels) are required")) };
+    let t = time_p(s, p, cid, CMD)?;
+    s.ensure_skin_models(b_p(p, "wait").unwrap_or(false)).map_err(|e| bad(CMD, e))?;
+    let pick = s.skin_face_at(target, t, x, y).map_err(|e| bad(CMD, e))?;
+    let chosen = !picks_of(group(s, cid, lid, uid)?).is_empty();
+    if chosen && s.skin_people(target, t).iter().any(|(_, c)| c.is_chosen(&pick.face)) {
+        // (chosen by an earlier call whose analysis was not made: `wait` still means it)
+        if b_p(p, "wait").unwrap_or(false) && !crate::skin_spots::analysis_current(&s.project, target) {
+            return skin_analyze(s, &json!({"comp": cid.0, "layer": lid.0, "effect": uid, "wait": true}));
+        }
+        return Ok(json!({"layer": lid.0, "effect": uid, "changed": false}));
+    }
+    let mut picks = picks_of(group(s, cid, lid, uid)?);
+    picks.push(pick);
+    set_faces(s, p, "Choose Face", target, &picks)
+}
+
+fn face_reset(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "skin.face.reset";
+    let target @ (cid, lid, uid) = skin_p(s, p, CMD)?;
+    super::group_unlocked(s, cid, vec![lid], CMD)?;
+    if str_of(group(s, cid, lid, uid)?, FACES).is_empty() {
+        return Ok(json!({"layer": lid.0, "effect": uid, "changed": false}));
+    }
+    set_faces(s, p, "Retouch All Faces", target, &[])
+}
+
 fn spot_add(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "skin.spot.add";
     let (cid, lid, uid) = skin_p(s, p, CMD)?;
@@ -283,7 +360,11 @@ fn spot_add(s: &mut Session, p: &Value) -> Result<Value> {
             None => UvMap::canonical().map_or(12.0, |m| m.manual_r()),
             Some(r) => r.as_f64().ok_or_else(|| bad(CMD, "r must be a number"))? as f32,
         };
-        ManualSpot::new(u as f32, v as f32, r).ok_or_else(|| bad(CMD, format!("u, v, r is not a place on the face layout (0..{UV_SIZE}, r above 0)")))?
+        // (every person after the first has a layout beside the last one's)
+        let people = skin_retouch::heal_tracks_of(str_of(group(s, cid, lid, uid)?, SPOTS)).map_or(1, |t| t.faces.len().max(1));
+        ManualSpot::new(u as f32, v as f32, r)
+            .filter(|m| person_of(m.u).0 < people)
+            .ok_or_else(|| bad(CMD, format!("u, v, r is not a place on the face layout (u 0..{}, v 0..{UV_SIZE}, r above 0)", people * UV_SIZE)))?
     } else {
         let (Some(x), Some(y)) = (f_p(p, "x"), f_p(p, "y")) else { return Err(bad(CMD, "x and y (layer pixels), or u and v (face layout), are required")) };
         let radius = match p.get("radius") {
