@@ -87,7 +87,8 @@
 //! [`HealTracks`]; two more passes feed every frame to [`Fitter::add`] (pass 3), whose
 //! [`SpotFit`]s go into the tracks' spots before a project keeps them ([`HealTracks::encode`]).
 //! At render time each frame's fitted
-//! spots become patches ([`HealTracks::patches`], [`plan_heal`], see `patch`), then the soft
+//! spots become patches ([`HealTracks::patches`], [`plan_heal`], see `patch`, and `wide` for the
+//! large marks of a close-up), then the soft
 //! blemish filter ([`plan_soften`], see `soften`; no analysis of the clip needed) plans its change
 //! of the patched frame, the spots the user keeps left alone ([`SpotChoices::kept`]), and
 //! [`apply_heal`] adds both to the frame in one pass.
@@ -109,6 +110,7 @@
 //! moles. Switching is applied at render time, so it needs no new analysis.
 
 mod choice;
+mod donor;
 mod face_uv;
 mod fit;
 mod flow;
@@ -116,13 +118,15 @@ mod hand;
 mod heal;
 mod look;
 mod patch;
+mod seen;
 mod soften;
 mod telea;
 mod track;
+mod wide;
 
 use std::sync::{Arc, OnceLock};
 
-use effectcraft_segment::selfie::{self, BODY_SKIN, FACE_SKIN, HAIR, OTHERS, SkinClasses};
+use effectcraft_segment::selfie::{self, BACKGROUND, BODY_SKIN, FACE_SKIN, HAIR, OTHERS, SkinClasses};
 use rayon::prelude::*;
 
 pub use choice::{Click, ListedSpot, MAX_HEAL, MAX_OFF, ManualSpot, SpotChoices, list_spots, same_mark};
@@ -136,6 +140,7 @@ pub use patch::{Heal, MAX_PLACES, MIN_AMOUNT, Patch, apply_heal, plan_heal};
 pub(super) use soften::zones;
 pub use soften::{EYE_ZONE, KeepPlace, NOSE_ZONE, SOFTEN, plan_soften};
 pub use track::{HARD_EDGE, RING_BYTES, Tracker};
+pub use wide::Wide;
 
 use super::{FEATURES, FrameLook, HAIR_E, HAIR_FINE, HAIR_POOL, MIN_SIGMA, convex_hull, hull_row, masked_blur, reflect101, upsample};
 use crate::util::smoothstep;
@@ -145,8 +150,10 @@ use crate::util::smoothstep;
 /// again. 2: places in layer pixels. 3: spots carry their face-surface place and hand-made spots.
 /// 4: a sure mesh places a spot whose track is left behind or sits on another mark. 5: spots carry
 /// pass 3's fit (exact places, one shape, healed or left alone). 6: moles, followed and kept by
-/// default. 7: hand-made spots are healed where they were clicked (`hand`).
-pub const CLIP_ANALYSIS_VERSION: u32 = 7;
+/// default. 7: hand-made spots are healed where they were clicked (`hand`). 8: large marks carry
+/// their whole hole and their donor (`donor`). 9: a highlight is no hard edge, a large mark is healed
+/// up to the face's edge, a clicked one with its rim.
+pub const CLIP_ANALYSIS_VERSION: u32 = 9;
 /// Side of the UV grid, pixels.
 pub const UV_SIZE: usize = 1024;
 
@@ -525,9 +532,17 @@ pub struct FrameRecord {
     pub skin_res: usize,
     /// `round(255·clamp(face + body, 0, 1)·(1 − hair)·(1 − others))` on the square, row-major.
     pub skin: Vec<u8>,
+    /// What may lie over the face, neither skin nor background (hair, glasses, clothes): the same at half
+    /// the plane's side ([`cover_plane`]). Empty: nothing.
+    pub cover: Vec<u8>,
 }
 
 impl FrameRecord {
+    /// Side of the cover's plane.
+    pub fn cover_res(&self) -> usize {
+        self.skin_res.div_ceil(2)
+    }
+
     /// The mesh hand-made spots are followed with.
     pub fn any_mesh(&self) -> Option<&[[f32; 2]]> {
         self.mesh.as_deref().or(self.late.as_deref().filter(|m| !m.is_empty()))
@@ -536,13 +551,22 @@ impl FrameRecord {
     /// The skin plane at frame position `(x, y)`, 0..1 (the cell under it; the square's edge cells
     /// outside it).
     pub fn skin_at(&self, x: f64, y: f64) -> f32 {
-        let res = self.skin_res as f64;
+        self.plane_at(&self.skin, self.skin_res, x, y)
+    }
+
+    /// The same of the cover's plane.
+    pub fn cover_at(&self, x: f64, y: f64) -> f32 {
+        self.plane_at(&self.cover, self.cover_res(), x, y)
+    }
+
+    fn plane_at(&self, plane: &[u8], side: usize, x: f64, y: f64) -> f32 {
+        let res = side as f64;
         let cell = |v: f64, a: usize, b: usize| {
             let t = (v - a as f64) / (b.saturating_sub(a)).max(1) as f64 * res;
             if t.is_finite() { t.clamp(0.0, res - 1.0) as usize } else { 0 }
         };
         let (sx, sy) = (cell(x, self.roi[0], self.roi[2]), cell(y, self.roi[1], self.roi[3]));
-        self.skin.get(sy * self.skin_res + sx).map_or(0.0, |v| f32::from(*v) / 255.0)
+        plane.get(sy * side + sx).map_or(0.0, |v| f32::from(*v) / 255.0)
     }
 }
 
@@ -554,7 +578,9 @@ pub fn record_of(look: &FrameLook, res: usize) -> Option<FrameRecord> {
     }
     let skin = skin_plane(&look.classes, res)?;
     let mesh = usable_mesh(look.mesh.as_deref());
-    Some(FrameRecord { mesh, late: None, roi: look.roi, face_h: look.face_h as f32, skin_res: res.clamp(1, selfie::SIZE), skin })
+    let skin_res = res.clamp(1, selfie::SIZE);
+    let cover = cover_plane(&look.classes, skin_res.div_ceil(2))?;
+    Some(FrameRecord { mesh, late: None, roi: look.roi, face_h: look.face_h as f32, skin_res, skin, cover })
 }
 
 /// The skin plane of the segmenter's classes on `res × res` cells (at most 256, the classes' own
@@ -565,15 +591,25 @@ pub fn skin_plane(classes: &SkinClasses, res: usize) -> Option<Vec<u8>> {
         return None;
     }
     let planes = [classes.plane(FACE_SKIN)?, classes.plane(BODY_SKIN)?, classes.plane(HAIR)?, classes.plane(OTHERS)?];
+    Some(cells(planes, res, |[f, b, hr, o]| (f + b).clamp(0.0, 1.0) * (1.0 - hr) * (1.0 - o)))
+}
+
+/// What is neither skin nor background on `res × res` cells: `round(255·(1 − background)·(1 − face −
+/// body))`, as [`skin_plane`].
+pub fn cover_plane(classes: &SkinClasses, res: usize) -> Option<Vec<u8>> {
+    if classes.data.len() != selfie::CLASSES * selfie::SIZE * selfie::SIZE {
+        return None;
+    }
+    let planes = [classes.plane(FACE_SKIN)?, classes.plane(BODY_SKIN)?, classes.plane(BACKGROUND)?];
+    Some(cells(planes, res, |[f, b, back]| (1.0 - back) * (1.0 - f - b).clamp(0.0, 1.0)))
+}
+
+/// `of` the classes' values (0..1), averaged over `res × res` cells.
+fn cells<const N: usize>(planes: [&[u8]; N], res: usize, of: impl Fn([f32; N]) -> f32) -> Vec<u8> {
     let n = selfie::SIZE;
-    let full: Vec<f32> = (0..n * n)
-        .map(|i| {
-            let [f, b, hr, o] = planes.map(|p| f32::from(p.get(i).copied().unwrap_or(0)) / 255.0);
-            (f + b).clamp(0.0, 1.0) * (1.0 - hr) * (1.0 - o)
-        })
-        .collect();
+    let full: Vec<f32> = (0..n * n).map(|i| of(planes.map(|p| f32::from(p.get(i).copied().unwrap_or(0)) / 255.0))).collect();
     let res = res.clamp(1, n);
-    let skin = (0..res * res)
+    (0..res * res)
         .map(|i| {
             let (cx, cy) = (i % res, i / res);
             let (xa, xb) = (cx * n / res, ((cx + 1) * n / res).max(cx * n / res + 1));
@@ -584,8 +620,7 @@ pub fn skin_plane(classes: &SkinClasses, res: usize) -> Option<Vec<u8>> {
             }
             (s / ((xb - xa) * (yb - ya)) as f32 * 255.0).round().clamp(0.0, 255.0) as u8
         })
-        .collect();
-    Some(skin)
+        .collect()
 }
 
 /// The mesh's frame positions when it has every layout point, all finite.
@@ -720,7 +755,8 @@ impl SpotCollector {
         let most = (part(TEXTURE_BUDGET) / per_sample).clamp(1, MAX_SAMPLES);
         let step = frames.div_ceil(most).max(2);
         let skin_res =
-            ((part(RECORD_BUDGET) / frames.max(1)).saturating_sub(RECORD_BASE_BYTES) as f64).sqrt().clamp(MIN_SKIN_RES as f64, selfie::SIZE as f64) as usize;
+            // (the cover's plane takes a quarter of the skin's)
+            ((part(RECORD_BUDGET) / frames.max(1)).saturating_sub(RECORD_BASE_BYTES) as f64 / 1.25).sqrt().clamp(MIN_SKIN_RES as f64, selfie::SIZE as f64) as usize;
         let s = if sensitivity.is_finite() { sensitivity.clamp(0.0, 1.0) } else { SENSITIVITY };
         SpotCollector { uv, frames, step, thresh: 9.0 - 5.0 * s, zone, samples: Vec::new(), records: vec![None; frames], skin_res, size: [0, 0] }
     }
@@ -744,7 +780,7 @@ impl SpotCollector {
     /// Bytes held by the stored textures and the records.
     pub fn stored_bytes(&self) -> usize {
         let tex: usize = self.samples.iter().map(|s| s.tex.len() + s.flags.len()).sum();
-        let rec: usize = self.records.iter().flatten().map(|r| r.skin.len() + r.mesh.as_ref().map_or(0, |m| m.len() * 8) + 64).sum();
+        let rec: usize = self.records.iter().flatten().map(|r| r.skin.len() + r.cover.len() + r.mesh.as_ref().map_or(0, |m| m.len() * 8) + 64).sum();
         tex + rec
     }
 
@@ -1326,6 +1362,8 @@ fn find_spots(uv: &UvMap, zone: &[bool], samples: &[Sample], thresh: f32, stop: 
 mod fit_tests;
 #[cfg(test)]
 mod hand_tests;
+#[cfg(test)]
+mod seen_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

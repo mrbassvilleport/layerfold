@@ -46,7 +46,10 @@
 //!
 //! **Hard edges**: in up to 50 mesh frames, a candidate healed by default placed by the mesh (with a fresh
 //! correction) is measured: the largest Sobel gradient of the blurred (σ 0.8) Lab L, per pixel, within
-//! `1.6·r`. A median of [`HARD_EDGE`] or more is an object on the skin (a piercing, a glasses rim):
+//! `1.6·r`. L is cut at the skin's own (the median beyond `1.8·r`) + [`LIT`]: a glossy pimple's highlight has
+//! a border as sharp as a ring's (9.2 on a close-up, 6.6 without it). Not cut on an object, which shows
+//! something grey that no light lies on (a chroma below half the skin's on [`GREY`] of the disc): the shaded side
+//! of metal, 11 % or more of a stud on a generated clip and none of any pimple. A median of [`HARD_EDGE`] or more is an object on the skin (a piercing, a glasses rim):
 //! never healed by default. A mole is followed all the same: it is kept, not healed, and a big dark
 //! mole's border is that sharp (a generated clip's measured above the threshold).
 
@@ -58,13 +61,17 @@ use rayon::prelude::*;
 
 use super::super::{gauss, reflect101};
 use super::heal::{HealSpot, HealTracks};
-use super::{Candidate, ClipSpots, FrameRecord, Kind, SLIDE, UvMap, gray_u8, lab_la, median_f64};
+use super::{Candidate, ClipSpots, FrameRecord, Kind, SLIDE, UvMap, gray_u8, lab, lab_la, median_f32, median_f64};
 use crate::util::smoothstep;
 
 use std::sync::Arc;
 
 /// Blemishes and moles have soft borders: measured up to 5.7 Lab L per pixel; a nose ring 10.8.
 pub const HARD_EDGE: f32 = 8.0;
+/// Lab L above the skin from which light is a highlight, and the share of the mark's disc (`πr²`) that is
+/// grey below that on an object.
+const LIT: f32 = 3.0;
+const GREY: f64 = 0.04;
 /// Frames sampled for the hard-edge test.
 const EDGE_SAMPLES: usize = 50;
 /// How much of a disagreement or of a blob's pull is taken per frame.
@@ -110,12 +117,17 @@ impl View<'_> {
 
     /// Lab (L, a) of the `2p + 1` square at `(xi, yi)`, or `None` when it leaves the view.
     fn lab_patch(&self, xi: f64, yi: f64, p: usize) -> Option<Vec<f32>> {
+        self.patch(xi, yi, p, lab_la)
+    }
+
+    /// `f` of every colour of that square.
+    fn patch<const N: usize>(&self, xi: f64, yi: f64, p: usize, f: fn(&[f32]) -> [f32; N]) -> Option<Vec<f32>> {
         let (x0, y0) = (xi - p as f64, yi - p as f64);
         if !(x0 >= 0.0 && y0 >= 0.0 && xi + (p as f64) < self.w as f64 && yi + (p as f64) < self.h as f64) {
             return None;
         }
         let (x0, y0, side) = (x0 as usize, y0 as usize, 2 * p + 1);
-        Some((0..side * side).flat_map(|i| lab_la(&self.rgb(x0 + i % side, y0 + i / side))).collect())
+        Some((0..side * side).flat_map(|i| f(&self.rgb(x0 + i % side, y0 + i / side))).collect())
     }
 }
 
@@ -220,32 +232,32 @@ fn lk_follow(a: &GrayPyramid, b: &GrayPyramid, pos: &[Option<[f64; 2]>], fh: f64
     out
 }
 
-/// The largest per-pixel Sobel gradient of the blurred Lab L within `1.6·r` of `(x, y)`.
+/// How hard the border of the mark at `(x, y)` is: the largest per-pixel Sobel gradient of the blurred
+/// Lab L within `1.6·r`, the light that lies on a soft mark left out (see the module doc).
 fn edge_strength(v: &View, x: f64, y: f64, r: f64) -> Option<f32> {
     let p = (3.0 * r) as usize + 4;
     if !(x.is_finite() && y.is_finite() && p < 4096) {
         return None;
     }
-    let la = v.lab_patch(x.round_ties_even(), y.round_ties_even(), p)?;
+    let patch = v.patch(x.round_ties_even(), y.round_ties_even(), p, lab)?;
     let side = 2 * p + 1;
-    let l: Vec<f32> = la.iter().step_by(2).copied().collect();
-    let l = gauss(&l, side, side, 1, 0.8);
-    let at = |x: isize, y: isize| l.get(reflect101(y, side) * side + reflect101(x, side)).copied().unwrap_or(0.0);
-    let mut best = f32::NEG_INFINITY;
-    let lim = 1.6 * r;
-    for j in 0..side {
-        for i in 0..side {
-            let (dx, dy) = (i as f64 - p as f64, j as f64 - p as f64);
-            if dx.hypot(dy) > lim {
-                continue;
-            }
-            let (x, y) = (i as isize, j as isize);
-            let gx = at(x + 1, y - 1) - at(x - 1, y - 1) + 2.0 * (at(x + 1, y) - at(x - 1, y)) + at(x + 1, y + 1) - at(x - 1, y + 1);
-            let gy = at(x - 1, y + 1) - at(x - 1, y - 1) + 2.0 * (at(x, y + 1) - at(x, y - 1)) + at(x + 1, y + 1) - at(x + 1, y - 1);
-            best = best.max(gx.hypot(gy) / 8.0);
-        }
-    }
-    best.is_finite().then_some(best)
+    let far = |i: usize| ((i % side) as f64 - p as f64).hypot((i / side) as f64 - p as f64);
+    let around = |c: usize| median_f32(&(0..side * side).filter(|&i| far(i) > 1.8 * r).filter_map(|i| patch.get(3 * i + c).copied()).collect::<Vec<_>>());
+    let skin = [around(0)?, around(1)?, around(2)?];
+    let patch = gauss(&patch, side, side, 3, 0.8);
+    let lit = skin[0] + LIT;
+    let grey = |c: &[f32]| matches!(c, [l, a, b] if *l < lit && a.hypot(*b) < 0.5 * skin[1].hypot(skin[2]));
+    let disc = || (0..side * side).filter(|&i| far(i) <= 1.6 * r);
+    let object = disc().filter(|&i| patch.get(3 * i..3 * i + 3).is_some_and(grey)).count() as f64 >= GREY * std::f64::consts::PI * r * r;
+    let top = if object { f32::INFINITY } else { lit };
+    let at = |x: isize, y: isize| patch.get(3 * (reflect101(y, side) * side + reflect101(x, side))).copied().unwrap_or(0.0).min(top);
+    let steep = |i: usize| {
+        let (x, y) = ((i % side) as isize, (i / side) as isize);
+        let gx = at(x + 1, y - 1) - at(x - 1, y - 1) + 2.0 * (at(x + 1, y) - at(x - 1, y)) + at(x + 1, y + 1) - at(x - 1, y + 1);
+        let gy = at(x - 1, y + 1) - at(x - 1, y - 1) + 2.0 * (at(x, y + 1) - at(x, y - 1)) + at(x + 1, y + 1) - at(x + 1, y - 1);
+        gx.hypot(gy) / 8.0
+    };
+    disc().map(steep).reduce(f32::max).filter(|v| v.is_finite())
 }
 
 /// One frame of the ring: its grey crop (and colour crop without a mesh), the places the forward

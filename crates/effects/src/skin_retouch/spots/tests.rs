@@ -353,3 +353,18 @@ fn finding_the_spots_stops_between_batches_when_asked() {
     }
     assert_eq!(whole.map(|c| c.candidates), Some(run(&uv, &[], 24).candidates));
 }
+
+#[test]
+fn what_lies_over_the_face_is_neither_skin_nor_background() {
+    use effectcraft_segment::selfie::{BACKGROUND, FACE_SKIN, HAIR};
+    // Left to right: background, hair, skin, each a quarter or more of the square.
+    let class = |x: usize| [BACKGROUND, HAIR, FACE_SKIN, FACE_SKIN][4 * x / SIZE];
+    let data = (0..CLASSES * SIZE * SIZE).map(|i| if class(i % SIZE) == i / (SIZE * SIZE) { 255 } else { 0 }).collect();
+    let classes = SkinClasses { data };
+    assert_eq!(cover_plane(&classes, 4).unwrap(), [0, 255, 0, 0].repeat(4));
+    assert_eq!(skin_plane(&classes, 4).unwrap(), [0, 0, 255, 255].repeat(4));
+    assert_eq!(cover_plane(&SkinClasses { data: vec![0; 5] }, 4), None);
+    let rec = record_of(&FrameLook { mesh: None, classes, roi: [0, 0, 400, 400], face_h: 300.0 }, 8);
+    let rec = rec.unwrap();
+    assert_eq!((rec.cover_res(), rec.cover.len(), rec.cover_at(150.0, 200.0), rec.cover_at(50.0, 200.0)), (4, 16, 1.0, 0.0));
+}

@@ -47,7 +47,11 @@
 //! [`FIT_NEW`], never where the track's alpha is below a half. Forwards over the clip the offset
 //! follows the found places; a frame without one drifts the offset back towards the last sure one
 //! (0.7 a frame). A mark just found anew is also followed backwards through up to [`RING`] earlier
-//! frames that were not sure, until it is lost or weak.
+//! frames that were not sure, until it is lost or weak. A fast turn back from the profile can also put the
+//! template on the shade of the contour, with a score that passes for sure, until the mark stands clear again.
+//! So a large mark found clearly (score ≥ [`FIT_CLEAR`]) is followed backwards once more, through every frame
+//! since the last time this was done (at most [`RING`]), sure ones and weak ones, and these places replace
+//! the others; where it is lost, or [`STRAY`] radii from its track, three frames lead over to the old places.
 //!
 //! **C. The shape.** Every frame where the track has alpha ≥ 0.99, a radius of at least 0.9 of the
 //! reference's and a mesh votes its `mark_mask` at its exact place, carried back to the reference
@@ -58,7 +62,9 @@
 //! 30°) where the shape moved by its extent + 5 px covers the least markness at the reference
 //! frame; `darkest` is the 2nd percentile of the reference's L on the shape. A frame is good when
 //! its score is ≥ [`FIT_MIN`] or it was weak; `conf` is 1 within [`HOLD`] frames of a good one and
-//! fades out over [`FADE`] more.
+//! fades out over [`FADE`] more. A mark whose shape has a radius of [`WIDE_MIN`] or more is stored
+//! with its whole hole and its donor instead (see `donor`), which pass 1 looks for on frames where
+//! the mark is seen; the decision below still goes by the shape.
 //!
 //! **D. One decision.** `astray` is the largest smoothed offset, the tether `3r + 10`; with five
 //! spots or more, offsets are taken against their per-frame median over the spots (a fast move
@@ -66,12 +72,23 @@
 //! `smoothstep(0.12, 0.3, |det lin|)·smoothstep(0, 0.05, alpha)·smoothstep(0, 1, conf)`, and the
 //! clearance the least distance of the warped shape's pixels (> 0.25) from what the frame's skin
 //! plane does not call skin (a 5×5 chamfer distance on its cells, ≤ 0.5 not skin, times the cell
-//! size; no record: 0). Next to an edge (clearance < [`WHOLE`]) only a good frame keeps its amount.
+//! size; no record: 0). A mark that is next to an edge (clearance < [`WHOLE`]) in fewer than
+//! [`WHOLE_FRAMES`] frames keeps its amount there in the good ones only.
 //! A spot further astray than the tether is [`LeftAlone::Lost`]; one whose patch is next to an edge
 //! in [`WHOLE_FRAMES`] frames or more, good or not, is [`LeftAlone::Edge`] (at a contour the mark is
 //! blurred and foreshortened and rarely good: counting good frames only let such a spot through,
 //! seen for a few frames at the contour and patched from the next one on); either has no amount in
 //! any frame. Every other spot is healed in every frame with an amount.
+//!
+//! A large mark (one with a hole and a donor) is healed through the whole turn of the head, in profile too: a
+//! big pimple that comes back at the contour is seen at once, and its fill keeps to the skin there by itself
+//! (see `wide`). Its amount is `smoothstep(0.05, 0.2, alpha)`, whether the mark is recognised or not (in
+//! profile it never is), a dip of alpha of a few frames left out. Before the first and after the last frame
+//! whose place a chain of matches joins to a clear one, it is healed at the face's contour only. Its local
+//! change is no thinner than [`STAND`], and only what lies over the face (the record's `cover`: hair,
+//! glasses) counts as an edge: the patch gives way to it ([`eased`]). In a fast turn the mesh slides over the
+//! skin, by several radii of the mark: where a large mark is found it is not lost, however far its track is.
+//! Where its look is not clear, its redness says where it is and how large the hole has to be (`seen`).
 //!
 //! # Order of work
 //!
@@ -90,7 +107,10 @@ use effectcraft_track::plane::Plane as TPlane;
 use rayon::prelude::*;
 
 use super::super::reflect101;
+use super::donor::{Cut, Donors, LOOKS, Place, WIDE_MIN, hole_of, radius};
 use super::heal::{HealTracks, LeftAlone, MAX_HALF, SpotFit};
+use super::seen::{Reach, Seen, covering};
+use super::wide::Wide;
 use super::{FrameRecord, ellipse, gray_u8, lab, median_f64, percentile};
 
 /// Mesh points that carry a spot's patch: enough that one point's jitter does not tip the 2×2.
@@ -111,6 +131,14 @@ pub const FIT_LOW: f64 = 0.3;
 pub const FIT_NEW: f64 = 0.55;
 /// Pixels searched next to a sure frame when the narrow search found nothing.
 pub const WIDE: usize = 9;
+/// Match score that leaves no doubt about the place.
+pub const FIT_CLEAR: f64 = 0.75;
+/// How much clearer than what is followed a large mark has to be at its track's own place to be taken instead.
+const FIT_OTHER: f64 = 0.1;
+/// Frames on either side among which a large mark's place is seen (see [`Spot::turned`]).
+const DIP: usize = 9;
+/// Radii a large mark may be from its track on the way back, where it is not clear.
+const STRAY: f64 = 2.5;
 /// Frames a mark just found is followed back through.
 pub const RING: usize = 30;
 /// Frames a patch stays whole past the last good one, and frames it fades over.
@@ -120,10 +148,14 @@ pub const FADE: usize = 4;
 pub const WHOLE: f32 = 12.0;
 /// ... in this many frames is healed in no frame (hair flying past in a blur is no edge).
 pub const WHOLE_FRAMES: usize = 3;
+/// Pixels from an edge at which a large mark's patch is whole again (at [`WHOLE`] there is none: nearer
+/// it bites into the hair or the contour), and the frames it takes to come or go.
+pub const FREE: f32 = 18.0;
+pub const EASE: usize = 6;
 /// Largest row sum of the skin's local change a frame may have (see [`wild`]).
 const MAX_LIN: f64 = 4.0;
 /// Bytes of recent frames (their boxes) kept for the way back.
-pub const RING_BYTES: usize = 128 << 20;
+pub const RING_BYTES: usize = 256 << 20;
 /// The tracker's smallest structure eigenvalue (see `track`).
 const MIN_EIGEN: f64 = 0.1;
 
@@ -396,7 +428,7 @@ fn median_blur(win: &Grid<[u8; 3]>, c: usize, k: usize) -> Grid<u8> {
 
 /// Binary dilation (`grow`) or erosion by the rows `-R..=R` of an element of half widths `half`;
 /// outside the plane takes no part in a dilation and counts as set in an erosion (OpenCV's).
-fn morph(m: &Grid<bool>, half: &[usize], grow: bool) -> Grid<bool> {
+pub(super) fn morph(m: &Grid<bool>, half: &[usize], grow: bool) -> Grid<bool> {
     let r = (half.len() / 2) as isize;
     let mut out = Grid::new(m.w, m.h);
     for y in 0..m.h as isize {
@@ -673,6 +705,25 @@ pub(super) fn wild(m: &[[f64; 2]; 2]) -> bool {
     (m[0][0].abs() + m[0][1].abs()).max(m[1][0].abs() + m[1][1].abs()) > MAX_LIN
 }
 
+/// How far a large mark's patch is squeezed at most: the skin turned away is thin, the pimple on it stands out.
+pub(super) const STAND: f64 = 0.5;
+
+/// The skin's local change with its shorter axis at least `least` of the longer.
+pub(super) fn stood(m: &[[f64; 2]; 2], least: f64) -> [[f64; 2]; 2] {
+    let [[a, b], [c, d]] = *m;
+    // The longer axis: the direction `v` of the reference stretched most, to `u` times its length.
+    let t = 0.5 * (2.0 * (a * b + c * d)).atan2(a * a + c * c - b * b - d * d);
+    let (v, w) = ([t.cos(), t.sin()], [-t.sin(), t.cos()]);
+    let (u, q) = (mul(m, v), mul(m, w));
+    let (long, short) = (u[0].hypot(u[1]), q[0].hypot(q[1]));
+    if !(long > 0.0 && short < least * long) {
+        return *m;
+    }
+    let side = if det(m) < 0.0 { -least } else { least };
+    let q = [-u[1] * side, u[0] * side];
+    [[u[0] * v[0] + q[0] * w[0], u[0] * v[1] + q[0] * w[1]], [u[1] * v[0] + q[1] * w[0], u[1] * v[1] + q[1] * w[1]]]
+}
+
 pub(super) fn det(m: &[[f64; 2]; 2]) -> f64 {
     m[0][0] * m[1][1] - m[0][1] * m[1][0]
 }
@@ -700,6 +751,18 @@ struct Reference {
     tsub: [f64; 2],
     /// The shape's half side.
     half: usize,
+    /// A large mark by its redness (see `seen`).
+    seen: Option<Seen>,
+}
+
+impl Reference {
+    /// The mark's mask on the shape's square, before growing.
+    fn own_shape(&self) -> Grid<bool> {
+        let (half, side) = (self.half as f64, 2 * self.half + 1);
+        let m = [[1.0, 0.0, self.cref[0] - self.o[0] as f64 - half], [0.0, 1.0, self.cref[1] - self.o[1] as f64 - half]];
+        let keep = self.keep.map(|k| if k { 1.0f32 } else { 0.0 });
+        warp(&keep, m, [0, 0, side, side], true).map(|v| v > 0.5)
+    }
 }
 
 /// The shape's half side for a reference radius.
@@ -741,7 +804,7 @@ fn reference(part: Part, best: usize, at: [f64; 4], mesh: &[[f32; 2]]) -> Option
     let e = likeness(&m.win, at[2], skin, Some(cap));
     let (tmpl, t0) = window(&e, cref[0] - m.o[0] as f64, cref[1] - m.o[1] as f64, th)?;
     let tsub = [cref[0] - m.o[0] as f64 - (t0[0] + th as isize) as f64, cref[1] - m.o[1] as f64 - (t0[1] + th as isize) as f64];
-    Some(Reference { best, at, part, keep: m.keep, o: m.o, cref, idx, th, skin, cap, tmpl, tsub, half: shape_half(at[2]) })
+    Some(Reference { best, at, part, keep: m.keep, o: m.o, cref, idx, th, skin, cap, tmpl, tsub, half: shape_half(at[2]), seen: None })
 }
 
 /// One frame of the ring.
@@ -800,7 +863,23 @@ struct Spot {
     anchor: [f64; 2],
     votes: Grid<f32>,
     seen: usize,
+    /// What a large mark's donor is looked for on, and the frames it is still to be looked for on (from each on, the
+    /// next one that has a mesh).
+    cuts: Vec<Cut>,
+    due: VecDeque<usize>,
+    /// Whether the mark is a large one by its look at the reference frame (or nearly: the voted shape can
+    /// come out larger).
+    large: bool,
+    /// The last frame its way back was taken from.
+    walked: Option<usize>,
+    /// Frames whose place a chain of matches joins to a clear one.
+    known: Vec<bool>,
+    /// How far a large mark reaches from its place, where its redness says so.
+    reach: Vec<Option<Reach>>,
 }
+
+/// How large another spot's hole may be, in radii of its track.
+const OTHER: f64 = 1.7;
 
 type Followed = (Option<[f64; 2]>, f64, bool, bool);
 
@@ -835,6 +914,12 @@ impl Spot {
             anchor: [0.0; 2],
             votes: Grid::default(),
             seen: 0,
+            cuts: Vec::new(),
+            due: VecDeque::new(),
+            large: false,
+            walked: None,
+            known: vec![false; n],
+            reach: vec![None; n],
         }
     }
 
@@ -874,11 +959,23 @@ impl Spot {
             reference(part, best, at, mesh)
         });
         match got {
-            Some(rf) => {
+            Some(mut rf) => {
                 let off = [rf.cref[0] - rf.at[0], rf.cref[1] - rf.at[1]];
                 (self.off, self.anchor) = (off, off);
                 let side = 2 * rf.half + 1;
                 self.votes = Grid::new(side, side);
+                // The voted shape can come out larger than the reference's own.
+                let own = radius(&grow_shape(&rf.own_shape()));
+                self.large = own >= 0.75 * WIDE_MIN;
+                if self.large {
+                    rf.seen = Seen::of(&rf.part, rf.cref, own, [rf.skin[1], rf.skin[2]], None);
+                }
+                if own >= 0.5 * WIDE_MIN {
+                    let meshed = |k: usize| records.get(k).and_then(Option::as_ref).is_some_and(|r| r.mesh.is_some());
+                    let ks: Vec<usize> = (0..self.tr.len()).filter(|k| meshed(*k) && self.at(*k).is_some_and(|p| p[3] >= 0.9)).collect();
+                    self.due = (0..LOOKS).filter_map(|i| ks.get(i * ks.len().saturating_sub(1) / (LOOKS - 1)).copied()).collect();
+                    self.due.make_contiguous().sort_unstable();
+                }
                 self.rf = Some(rf);
             }
             None => self.left = Some(LeftAlone::NoMark),
@@ -898,10 +995,10 @@ impl Spot {
         ([[s, 0.0], [0.0, s]], false)
     }
 
-    /// The best likeness of the mark's look in `part` within `search` px of `centre` and the
-    /// leash of `home` (section B).
-    fn find(rf: &Reference, part: &Part, centre: [f64; 2], search: usize, lin: &[[f64; 2]; 2], home: [f64; 2], r: f64) -> (f64, Option<[f64; 2]>) {
-        let leash = 1.5 * rf.at[2] + 4.0;
+    /// The best likeness of the mark's look in `part` within `search` px of `centre`, no further
+    /// from the place it is `tied` to than that leash (section B).
+    fn find(rf: &Reference, part: &Part, centre: [f64; 2], search: usize, lin: &[[f64; 2]; 2], tied: ([f64; 2], f64), r: f64) -> (f64, Option<[f64; 2]>) {
+        let (home, leash) = tied;
         let th = rf.th as f64;
         let norm = (lin[0][0].abs() + lin[0][1].abs()).max(lin[1][0].abs() + lin[1][1].abs());
         let s = ((th * norm.max(1.0)).ceil() as usize) | 1;
@@ -980,11 +1077,12 @@ impl Spot {
             if p[3] < 0.5 {
                 return (None, -1.0, false, sure_before);
             }
-            let (mx, at) = Self::find(rf, &fk.part, home, leash.ceil() as usize, &lin, home, p[2]);
+            let (mx, at) = Self::find(rf, &fk.part, home, leash.ceil() as usize, &lin, (home, leash), p[2]);
             return (at.filter(|_| mx >= FIT_NEW), mx, false, sure_before);
         }
         let guess = [spot[0] + off[0], spot[1] + off[1]];
         let mut tries = vec![(guess, SEARCH)];
+        let mut carried = None;
         // The mark itself followed from the neighbour frame (the picture's own motion, there and back).
         if let (Some(b), Some(a0)) = (before.and_then(|b| cx.frame(b)), before.and_then(|b| self.place.get(b).copied().flatten())) {
             let org = [b.part.x0 as f64, b.part.y0 as f64];
@@ -992,22 +1090,47 @@ impl Spot {
             if let Some(a1) = lk(&g0, &g1, a0, org)
                 && let Some(b0) = lk(&g1, &g0, a1, org)
                 && (b0[0] - a0[0]).hypot(b0[1] - a0[1]) < 1.0
-                && (a1[0] - home[0]).hypot(a1[1] - home[1]) < leash
             {
-                tries.push((a1, 3));
+                if (a1[0] - home[0]).hypot(a1[1] - home[1]) < leash {
+                    tries.push((a1, 3));
+                }
+                carried = Some(a1);
             }
         }
         let mut got = (f64::NEG_INFINITY, None);
         for (c, sr) in tries {
-            let t = Self::find(rf, &fk.part, c, sr, &lin, home, p[2]);
+            let t = Self::find(rf, &fk.part, c, sr, &lin, (home, leash), p[2]);
             if t.0 > got.0 {
                 got = t;
+            }
+        }
+        // In a fast turn the track can jump further than that from one frame to the next. A large mark that is
+        // found where the picture's own motion has it, or clear near the track, is there.
+        if got.0 < FIT_CLEAR && before.is_some_and(|b| self.clear(b)) {
+            let far = 4.0 * rf.at[2];
+            let mut there = carried.map_or((-1.0, None), |a| Self::find(rf, &fk.part, a, 3, &lin, (a, leash), p[2]));
+            // (the clearer of the two: the mark next to it moves with the skin as well)
+            let t = Self::find(rf, &fk.part, guess, far.ceil() as usize, &lin, (guess, 2.0 * far), p[2]);
+            if t.0 >= FIT_CLEAR.max(there.0) {
+                there = t;
+            }
+            if there.0 >= if got.0 >= FIT_MIN { FIT_CLEAR } else { FIT_MIN } {
+                return (there.1, there.0, false, sure_before);
+            }
+        }
+        // What is followed can be another mark next to it, taken for it in a turn. The mark itself, clear where its
+        // track has it, puts an end to that.
+        if got.0 < 1.0 - FIT_OTHER && self.large {
+            let own = [spot[0] + rf.cref[0] - rf.at[0], spot[1] + rf.cref[1] - rf.at[1]];
+            let t = Self::find(rf, &fk.part, own, leash.ceil() as usize, &lin, (own, leash), p[2]);
+            if t.0 >= FIT_CLEAR.max(got.0 + FIT_OTHER) {
+                return (t.1, t.0, false, sure_before);
             }
         }
         if got.0 >= FIT_LOW {
             return (got.1, got.0, got.0 < FIT_MIN, sure_before);
         }
-        let (mx, at) = Self::find(rf, &fk.part, guess, WIDE, &lin, home, p[2]);
+        let (mx, at) = Self::find(rf, &fk.part, guess, WIDE, &lin, (home, leash), p[2]);
         (at.filter(|_| mx >= FIT_MIN), mx, false, sure_before)
     }
 
@@ -1025,6 +1148,10 @@ impl Spot {
         if let (Some(s), Some(e)) = (self.score.get_mut(k), self.edge.get_mut(k)) {
             (*s, *e) = (s.max(mx), weak);
         }
+        let joined = k.checked_sub(1).and_then(|b| self.known.get(b)).copied().unwrap_or(false);
+        if let Some(v) = self.known.get_mut(k) {
+            *v = found.is_some() && (joined || mx >= FIT_CLEAR);
+        }
         if let Some(f) = found {
             self.off = [f[0] - spot[0], f[1] - spot[1]];
             if mx >= FIT_MIN {
@@ -1036,6 +1163,18 @@ impl Spot {
         }
         if let Some(pl) = self.place.get_mut(k) {
             *pl = Some([spot[0] + self.off[0], spot[1] + self.off[1]]);
+        }
+        if self.large {
+            if found.is_some() && mx >= FIT_CLEAR {
+                self.look_back(rf, k, cx);
+            } else if let Some((f, reach)) = self.by_redness(rf, k, [spot[0] + self.off[0], spot[1] + self.off[1]], cx) {
+                self.off = [f[0] - spot[0], f[1] - spot[1]];
+                self.anchor = self.off;
+                if let (Some(p), Some(r), Some(v)) = (self.place.get_mut(k), self.reach.get_mut(k), self.known.get_mut(k)) {
+                    // (a clip can end in the turn, with the mark in plain sight)
+                    (*p, *r, *v) = (Some(f), Some(reach), *v || joined);
+                }
+            }
         }
         if found.is_none() || mx < FIT_MIN || sure_before {
             return;
@@ -1050,7 +1189,15 @@ impl Spot {
                 break;
             }
             let (f2, m2, w2, _) = self.follow(rf, jj, Some(jj + 1), b_off, b_anchor, cx);
-            let (Some(f2), Some(q)) = (f2, self.at(jj)) else { break };
+            let (Some(mut f2), Some(q)) = (f2, self.at(jj)) else { break };
+            if self.reach.get(jj).is_some_and(Option::is_some) {
+                // The reach is measured from the place: both or neither.
+                let red = self.by_redness(rf, jj, f2, cx);
+                f2 = red.map_or(f2, |(f, _)| f);
+                if let Some(r) = self.reach.get_mut(jj) {
+                    *r = red.map(|(_, r)| r);
+                }
+            }
             if let Some(pl) = self.place.get_mut(jj) {
                 *pl = Some(f2);
             }
@@ -1064,6 +1211,161 @@ impl Spot {
             b_anchor = b_off;
             j = jj;
         }
+    }
+
+    /// The way back from frame `k`, where a large mark is clear, through the frames before it, up to the last
+    /// one this was done from; and further, where the mark is clearer on the way back than what was
+    /// followed there (another mark next to it, until this one came out of the turn).
+    fn look_back(&mut self, rf: &Reference, k: usize, cx: &Cx) {
+        let from = self.walked.replace(k).map_or(0, |b| b + 1);
+        let (mut off, mut anchor) = (self.off, self.anchor);
+        for j in (k.saturating_sub(RING)..k).rev() {
+            // A frame the ring no longer holds (few fit on a large picture) says nothing about the mark.
+            let Some(at) = self.at(j).filter(|_| cx.frame(j).is_some()) else { return };
+            let old = self.place.get(j).copied().flatten().unwrap_or([at[0], at[1]]);
+            let apart = |f: [f64; 2]| (f[0] - old[0]).hypot(f[1] - old[1]) > rf.at[2];
+            if j < from && !apart([at[0] + off[0], at[1] + off[1]]) {
+                return;
+            }
+            let (mut found, mut m, weak, _) = self.follow(rf, j, Some(j + 1), off, anchor, cx);
+            if found.is_none() {
+                // The mesh slides over the skin in a fast turn: as when a mark is looked for anew.
+                (found, m, ..) = self.follow(rf, j, None, off, off, cx);
+            }
+            let better = m > self.score.get(j).copied().unwrap_or(0.0) || (j + 1 < from && m >= FIT_CLEAR);
+            if j < from && !(found.is_some_and(apart) && better) {
+                return;
+            }
+            let mut reach = None;
+            if m < FIT_CLEAR
+                && let Some((f, r)) = self.by_redness(rf, j, found.unwrap_or([at[0] + off[0], at[1] + off[1]]), cx)
+            {
+                (found, reach) = (Some(f), Some(r));
+            }
+            let weak = weak && reach.is_none();
+            let Some(f) = found.filter(|f| m >= FIT_CLEAR || (f[0] - at[0]).hypot(f[1] - at[1]) < STRAY * rf.at[2]) else {
+                // Lost in the blur of the turn: over to the places of the way forwards.
+                for (i, share) in [0.75, 0.5, 0.25].into_iter().enumerate() {
+                    // (not where the redness has the mark: its reach is measured from that place)
+                    let Some(j) = j.checked_sub(i).filter(|j| *j >= from && self.reach.get(*j).is_some_and(Option::is_none)) else { return };
+                    let (Some(at), Some(Some(p))) = (self.at(j), self.place.get_mut(j)) else { return };
+                    for c in 0..2 {
+                        p[c] += share * (at[c] + off[c] - p[c]);
+                    }
+                }
+                return;
+            };
+            if let (Some(p), Some(s), Some(e)) = (self.place.get_mut(j), self.score.get_mut(j), self.edge.get_mut(j)) {
+                (*p, *s, *e) = (Some(f), m.max(FIT_MIN), weak);
+            }
+            if let (Some(v), Some(r)) = (self.known.get_mut(j), self.reach.get_mut(j)) {
+                (*v, *r) = (true, reach);
+            }
+            off = [f[0] - at[0], f[1] - at[1]];
+            if !weak {
+                anchor = off;
+            }
+        }
+    }
+
+    /// Where the redness of a large mark puts it in frame `k`, near `at`, and how far it reaches from there.
+    fn by_redness(&self, rf: &Reference, k: usize, at: [f64; 2], cx: &Cx) -> Option<([f64; 2], Reach)> {
+        let (like, f) = (rf.seen.as_ref()?, cx.frame(k)?);
+        let (lin, _) = self.lin(rf, k, cx);
+        if wild(&lin) {
+            return None;
+        }
+        let lin = stood(&lin, STAND);
+        let scale = (0..2).map(|c| lin[0][c].hypot(lin[1][c])).fold(0.0, f64::max).clamp(0.3, 3.0);
+        let seen = Seen::of(&f.part, at, like.radius() * scale, [rf.skin[1], rf.skin[2]], Some((like, scale)))?;
+        // From the middle of the red to the mark's own point, as at the reference frame.
+        let by = mul(&lin, [rf.cref[0] - like.at[0], rf.cref[1] - like.at[1]]);
+        let c = [seen.at[0] + by[0], seen.at[1] + by[1]];
+        Some((c, seen.reach(c)))
+    }
+
+    /// The skin's change that a large mark's hole is laid with in frame `k`.
+    fn laid(&self, p: &Planned, lin: &[[f64; 2]; 2], k: usize) -> [[f64; 2]; 2] {
+        let (s, g) = p.laid.get(k).copied().unwrap_or((STAND, 1.0));
+        stood(lin, s).map(|r| r.map(|v| v * g))
+    }
+
+    /// Whether a large mark is clear in frame `k`: there it cannot have been lost, however far from its track it is.
+    fn clear(&self, k: usize) -> bool {
+        self.large && self.score.get(k).is_some_and(|s| *s >= FIT_CLEAR)
+    }
+
+    /// Whether a large mark was found in frame `k`: clear, or (`weaker`) followed there or seen by its redness.
+    fn found(&self, k: usize, weaker: bool) -> bool {
+        let known = self.known.get(k).copied().unwrap_or(false) && self.score.get(k).is_some_and(|s| *s >= FIT_MIN);
+        self.clear(k) || (self.large && weaker && (known || self.reach.get(k).is_some_and(Option::is_some)))
+    }
+
+    /// The frames that show a large mark: from the first where its place is known to the last.
+    fn shown(&self) -> Vec<bool> {
+        (0..self.known.len()).map(|k| self.known.contains(&true) && !self.unknown(k)).collect()
+    }
+
+    /// How far a large mark's place in frame `k` faces the camera (the track's alpha), a dip of a few frames
+    /// between two that see it left out: in the depth of a turn the mesh has the place turned away while the
+    /// pimple still stands out at the contour. Before the first frame that sees it, or next to one that does
+    /// not, the place is hidden: what is there is a strand of hair or the nose.
+    fn turned(&self, k: usize) -> f64 {
+        let alpha = |j: usize| self.at(j).map(|p| p[3]).filter(|a| *a > 0.0);
+        let most = |v: f64, a: f64| v.max(a);
+        let before = (0..DIP).map_while(|i| alpha(k.checked_sub(i)?)).fold(0.0, most);
+        let after = (0..DIP).map_while(|i| alpha(k + i)).fold(0.0, most);
+        before.min(after)
+    }
+
+    /// The places before the first known one are known too as far back as the mark was found surely in every
+    /// frame, without a jump (the frames kept for the way back are few on a large picture).
+    fn know_the_start(&mut self) {
+        let Some(first) = self.known.iter().position(|v| *v) else { return };
+        let off = |s: &Spot, j: usize| s.place.get(j).copied().flatten().zip(s.at(j)).map(|(c, p)| [c[0] - p[0], c[1] - p[1]]);
+        for j in (0..first).rev() {
+            let sure = self.score.get(j).is_some_and(|s| *s >= FIT_MIN);
+            let (Some(a), Some(b), Some(p)) = (off(self, j), off(self, j + 1), self.at(j)) else { return };
+            if !sure || (a[0] - b[0]).hypot(a[1] - b[1]) > 0.5 * p[2] {
+                return;
+            }
+            self.known[j] = true;
+        }
+    }
+
+    /// Whether frame `k` lies outside the frames where the mark's place is known: before the first or after the
+    /// last of them the track alone says where it is, and that can be on a strand of hair.
+    fn unknown(&self, k: usize) -> bool {
+        self.known.contains(&true) && !(self.known.iter().take(k + 1).any(|v| *v) && self.known.iter().skip(k).any(|v| *v))
+    }
+
+    /// Keeps frame `k` for the choice of a large mark's donor. The track's place will do where the mark itself was not found
+    /// surely (a turned head, a blur): those are the frames that show the lips or a wall where the
+    /// others show skin, and a few pixels change nothing in the skin around. `others`: the
+    /// frame's spots by their place in the list (`mine` is this one's).
+    fn look_around(&mut self, k: usize, rgb: &[[f32; 3]], size: [usize; 2], others: &[(usize, [f64; 3])], mine: usize, cx: &Cx) {
+        if self.due.front().is_none_or(|d| *d > k) {
+            return;
+        }
+        let (Some(rf), Some(at)) = (self.rf.as_ref(), self.place.get(k).copied().flatten()) else { return };
+        let (lin, has) = self.lin(rf, k, cx);
+        if !has || wild(&lin) {
+            return;
+        }
+        while self.due.front().is_some_and(|d| *d <= k) {
+            self.due.pop_front();
+        }
+        let rec = cx.records.get(k).and_then(Option::as_ref);
+        let others: Vec<[f64; 3]> = others.iter().filter(|(j, _)| *j != mine).map(|(_, o)| *o).collect();
+        let place = Place {
+            rgb: &|x, y| rgb.get(y * size[0] + x).map_or([0.0; 3], |c| c.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) * 255.0 } else { 0.0 })),
+            size,
+            at,
+            lin,
+            others: &others,
+            skin: &|x, y| rec.is_none_or(|r| r.skin_at(x, y) >= 0.5),
+        };
+        self.cuts.extend(Cut::of(&place, Cut::reach(1.05 * rf.half as f64)));
     }
 
     /// A final frame's vote for the shape (section C).
@@ -1122,8 +1424,13 @@ struct Planned {
     good: Vec<bool>,
     conf: Vec<f32>,
     grain: [f64; 2],
+    /// A large mark's hole, its half side, where its donor lies and its limits.
+    wide: Option<(Grid<bool>, usize, [f64; 2], Wide)>,
+    /// How that hole is laid in every frame (see `seen::covering`), smoothed in time.
+    laid: Vec<(f64, f64)>,
     darkest: f32,
-    astray: f64,
+    /// How far every frame's place is from the track (or from what the other tracks do).
+    dev: Vec<Option<f64>>,
     tether: f64,
 }
 
@@ -1202,7 +1509,11 @@ impl<'a> Fitter<'a> {
 
     fn held(&self) -> usize {
         let ring: usize = self.ring.iter().map(|f| f.part.bytes() + f.pyr.as_ref().map_or(0, |p| p.levels.iter().map(|l| l.data.len() * 12).sum())).sum();
-        let kept: usize = self.spots.iter().map(|s| s.best.as_ref().map_or(0, |b| b.2.bytes()) + s.rf.as_ref().map_or(0, |r| r.part.bytes())).sum();
+        let kept: usize = self
+            .spots
+            .iter()
+            .map(|s| s.best.as_ref().map_or(0, |b| b.2.bytes()) + s.rf.as_ref().map_or(0, |r| r.part.bytes()) + s.cuts.iter().map(Cut::bytes).sum::<usize>())
+            .sum();
         ring + kept
     }
 
@@ -1243,6 +1554,11 @@ impl<'a> Fitter<'a> {
         self.peak = self.peak.max(self.held());
         let cx = Cx { records: self.records, ring: &self.ring, n: self.n };
         self.spots.par_iter_mut().for_each(|s| s.step(index, &cx));
+        if self.spots.iter().any(|s| s.due.front().is_some_and(|d| *d <= index)) {
+            let near = |s: &Spot| s.at(index).filter(|p| p[3] > 0.3).map(|p| [p[0], p[1], OTHER * p[2] + 2.0]);
+            let others: Vec<(usize, [f64; 3])> = self.spots.iter().enumerate().filter_map(|(j, s)| Some((j, near(s)?))).collect();
+            self.spots.par_iter_mut().enumerate().for_each(|(j, s)| s.look_around(index, rgb, [w, h], &others, j, &cx));
+        }
         // Only the newest frame's pyramid is needed again (the next frame's way forward).
         let len = self.ring.len();
         for f in self.ring.iter_mut().take(len.saturating_sub(1)) {
@@ -1293,14 +1609,8 @@ impl<'a> Fitter<'a> {
                 .collect();
             for (p, s) in planned.iter_mut().zip(&self.spots) {
                 let (Some(p), Some(rf)) = (p.as_mut(), s.rf.as_ref()) else { continue };
-                let dev = p
-                    .offs
-                    .iter()
-                    .zip(&common)
-                    .filter_map(|(o, c)| o.map(|o| (o[0] - c[0]).hypot(o[1] - c[1])))
-                    .filter(|d| d.is_finite())
-                    .fold(f64::NAN, f64::max);
-                p.astray = if dev.is_nan() { 0.0 } else { dev };
+                let dev = |k: usize| Some((p.offs.get(k).copied().flatten()?, common.get(k)?)).map(|(o, c)| (o[0] - c[0]).hypot(o[1] - c[1]));
+                p.dev = (0..n).map(dev).collect();
                 p.tether = 3.0 * rf.at[2] + 6.0;
             }
         }
@@ -1308,14 +1618,23 @@ impl<'a> Fitter<'a> {
         let mut clear = vec![vec![99f32; n]; self.spots.len()];
         for k in 0..n {
             let rec = self.records.get(k).and_then(Option::as_ref);
-            let mut dist: Option<Vec<f32>> = None;
+            let (mut dist, mut over): (Option<Vec<f32>>, Option<Vec<f32>>) = (None, None);
             for (j, (s, p)) in self.spots.iter().zip(&planned).enumerate() {
                 let (Some(p), Some(rf)) = (p.as_ref(), s.rf.as_ref()) else { continue };
                 let Some((a, px)) = patch_pixels(s, rf, p, k, &cx, self.size) else { continue };
                 let d = match rec {
                     Some(r) => {
-                        let res = r.skin_res.max(1);
-                        let dt = dist.get_or_insert_with(|| chamfer(&r.skin.iter().map(|v| *v >= 128).collect::<Vec<_>>(), res, res));
+                        // A large mark's patch keeps to the skin at the face's contour by itself (`wide`): only
+                        // what lies over the face matters.
+                        let (res, dt) = if p.wide.is_none() {
+                            let res = r.skin_res.max(1);
+                            (res, dist.get_or_insert_with(|| chamfer(&r.skin.iter().map(|v| *v >= 128).collect::<Vec<_>>(), res, res)))
+                        } else if r.cover.is_empty() {
+                            (1, over.get_or_insert_with(|| vec![f32::MAX]))
+                        } else {
+                            let res = r.cover_res().max(1);
+                            (res, over.get_or_insert_with(|| chamfer(&r.cover.iter().map(|v| *v < 128).collect::<Vec<_>>(), res, res)))
+                        };
                         let cell = (r.roi[2] as f64 - r.roi[0] as f64) / res as f64;
                         let cell_of = |v: f64, o: usize| -> usize { ((v - o as f64) / cell).trunc().clamp(0.0, (res - 1) as f64) as usize };
                         px.iter()
@@ -1326,9 +1645,7 @@ impl<'a> Fitter<'a> {
                 };
                 let c = d as f32;
                 if let (Some(cl), Some(am)) = (clear.get_mut(j).and_then(|v| v.get_mut(k)), amount.get_mut(j).and_then(|v| v.get_mut(k))) {
-                    *cl = c;
-                    // Near an edge a patch works only on a mark that is seen there: nothing lingers next to hair.
-                    *am = if c >= WHOLE || p.good.get(k).copied().unwrap_or(false) { a as f32 } else { 0.0 };
+                    (*cl, *am) = (c, a as f32);
                 }
             }
         }
@@ -1347,22 +1664,40 @@ impl<'a> Fitter<'a> {
                 facts.push(fact);
                 continue;
             };
+            // A large mark is not lost where it was found, however far its track has slid over the skin; where it was
+            // not, that far away, the patch may be on anything.
+            let mut am = am;
+            let astray = |k: usize| p.dev.get(k).copied().flatten().filter(|d| d.is_finite() && !s.found(k, p.wide.is_some())).unwrap_or(0.0);
+            let astray = (0..n).map(|k| (k, astray(k)));
+            let (mut most, mut gone) = (0.0f64, 0);
+            for (k, d) in astray {
+                match am.get_mut(k) {
+                    Some(a) if p.wide.is_some() && d > p.tether => {
+                        gone += usize::from(*a > 0.0);
+                        *a = 0.0;
+                    }
+                    _ => most = most.max(d),
+                }
+            }
+            let most = if 3 * gone > am.iter().filter(|a| **a > 0.0).count() { f64::INFINITY } else { most };
             // Every frame with a patch counts (unmeasured ones keep the clearance they started with, far).
             let near = cl.iter().filter(|c| **c < WHOLE).count();
-            let why = if p.astray > p.tether {
-                Some(LeftAlone::Lost)
-            } else if near >= WHOLE_FRAMES {
-                Some(LeftAlone::Edge)
+            let decided = if most > p.tether {
+                Err(LeftAlone::Lost)
+            } else if near < WHOLE_FRAMES && p.wide.is_none() {
+                // Near an edge a patch works only on a mark that is seen there: nothing lingers next to hair.
+                Ok(am.iter().zip(&cl).zip(&p.good).map(|((a, c), good)| if *c >= WHOLE || *good { *a } else { 0.0 }).collect())
             } else {
-                None
+                p.wide.as_ref().and_then(|_| eased(&am, &cl, &s.shown())).ok_or(LeftAlone::Edge)
             };
-            let am = if why.is_some() { vec![0.0; n] } else { am };
+            let why = decided.as_ref().err().copied();
+            let am: Vec<f32> = decided.unwrap_or_else(|_| vec![0.0; n]);
             fact.left = why;
             fact.place = p.place.clone();
             fact.amount = am.clone();
             fact.shape_px = p.shape.d.iter().filter(|v| **v).count();
             fact.grain = p.grain;
-            (fact.astray, fact.tether) = (p.astray, p.tether);
+            (fact.astray, fact.tether) = (most, p.tether);
             let fit = match why {
                 Some(w) => SpotFit::left_alone(w),
                 None => {
@@ -1371,11 +1706,16 @@ impl<'a> Fitter<'a> {
                             let a = am.get(k).copied().unwrap_or(0.0);
                             let c = p.place.get(k).copied().flatten()?;
                             let (lin, _) = s.lin(rf, k, &cx);
+                            let lin = if p.wide.is_some() { s.laid(p, &lin, k) } else { lin };
                             (a > 0.0).then_some([c[0] as f32, c[1] as f32, lin[0][0] as f32, lin[0][1] as f32, lin[1][0] as f32, lin[1][1] as f32, a])
                         })
                         .collect();
                     let skin = [p.darkest, rf.skin[1], rf.skin[2]];
-                    SpotFit::healed(rf.half, p.shape.d.clone(), p.grain.map(|v| v as f32), skin, &places).unwrap_or_else(|| {
+                    let healed = match &p.wide {
+                        Some((hole, half, to, w)) => SpotFit::healed(*half, hole.d.clone(), to.map(|v| v as f32), skin, &places).map(|f| f.widened(Some(*w))),
+                        None => SpotFit::healed(rf.half, p.shape.d.clone(), p.grain.map(|v| v as f32), skin, &places),
+                    };
+                    healed.unwrap_or_else(|| {
                         fact.left = Some(LeftAlone::NoMark);
                         SpotFit::left_alone(LeftAlone::NoMark)
                     })
@@ -1388,10 +1728,55 @@ impl<'a> Fitter<'a> {
     }
 }
 
+/// The amounts of a large mark: gone where what lies over the face (hair) is [`WHOLE`] or nearer, whole
+/// from [`FREE`] on, and never changing faster than over [`EASE`] frames; next to frames that do not show
+/// the place at all (behind the nose) over half as many. `None` when hair leaves it whole, and that for
+/// [`EASE`] frames on end or far from any hair, in less than a third of the frames that show it.
+///
+/// Easing leaves a mark half healed in plain sight, so where the frame shows it for certain (`shown`) and nothing
+/// is near, the amount is whole at once, and goes from there to the frames next to it.
+pub(super) fn eased(amount: &[f32], clear: &[f32], shown: &[bool]) -> Option<Vec<f32>> {
+    let slow = |mut e: Vec<f32>, frames: f32| {
+        for _ in 0..2 {
+            let mut before = 1.0f32;
+            for v in e.iter_mut() {
+                *v = v.min(before + 1.0 / frames);
+                before = *v;
+            }
+            e.reverse();
+        }
+        e
+    };
+    let free: Vec<f32> = amount.iter().zip(clear).map(|(a, c)| if *a > 0.0 { ((c - WHOLE) / (FREE - WHOLE)).clamp(0.0, 1.0) } else { 1.0 }).collect();
+    let e = slow(free.clone(), EASE as f32);
+    let there = slow(amount.iter().map(|a| if *a > 0.05 { 1.0 } else { 0.0 }).collect(), 0.5 * EASE as f32);
+    // (one less what is held: as far from every such frame as easing goes)
+    let held = amount.iter().zip(&free).zip(shown).map(|((a, f), s)| if *s && *a > 0.05 && *f >= 1.0 { 0.0 } else { 1.0 }).collect();
+    let held = slow(held, 0.5 * EASE as f32);
+    let plain = |k: usize| (1.0 - held[k]).min(free[k]);
+    let seen = amount.iter().filter(|a| **a > 0.0).count();
+    // As it comes out: a strand that passes now and then leaves the frames between whole. Not a frame here and
+    // there, though: a patch that blinks is worse than the mark.
+    let full: Vec<usize> = (0..amount.len()).filter(|&k| amount[k] > 0.0 && e[k].max(plain(k)) >= 1.0).collect();
+    let runs = full.chunk_by(|a, b| a + 1 == *b);
+    let whole: usize = runs.map(|run| if run.len() >= EASE { run.len() } else { run.iter().filter(|&&k| e[k] >= 1.0).count() }).sum();
+    (3 * whole >= seen).then(|| (0..amount.len()).map(|k| if there[k] > 0.0 { amount[k] * e[k].min(there[k]).max(plain(k)) } else { 0.0 }).collect())
+}
+
 /// A mark's pixels grown over its soft rim and closed (section C).
 pub(super) fn grow_shape(shape: &Grid<bool>) -> Grid<bool> {
     let shape = morph(&morph(shape, &ellipse(GROW), true), &ellipse(2), true);
     morph(&shape, &ellipse(2), false)
+}
+
+/// The whole hole of a mark (see `donor`) and its half side, when its shape has a radius of `least`
+/// or more. `r`: the spot's own radius, `part`: the frame the shape is of, with its float L.
+pub(super) fn whole(part: &Part, cref: [f64; 2], shape: &Grid<bool>, half: usize, r: f64, least: f64) -> Option<(Grid<bool>, usize)> {
+    if radius(shape) < least {
+        return None;
+    }
+    let (l, _) = part.sub(&part.l, cref[0], cref[1], reference_reach(r))?;
+    hole_of(&l, shape, half)
 }
 
 /// Where the grain comes from: the cleanest skin next to the mark, at the reference frame.
@@ -1433,6 +1818,8 @@ pub(super) fn darkest_of(part: &Part, cref: [f64; 2], shape: &Grid<bool>, half: 
 
 /// Section C and what D needs per spot; `None`: left alone (`NoMark` set on the spot).
 fn plan(s: &mut Spot, cx: &Cx) -> Option<Planned> {
+    let cuts = std::mem::take(&mut s.cuts);
+    s.know_the_start();
     let rf = s.rf.as_ref()?;
     let n = cx.n;
     let (half, side) = (rf.half, 2 * rf.half + 1);
@@ -1443,9 +1830,7 @@ fn plan(s: &mut Spot, cx: &Cx) -> Option<Planned> {
     }
     if !shape.d.iter().any(|v| *v) {
         // The frames disagree about the mark (a faint one): its look at the reference frame alone.
-        let m = [[1.0, 0.0, rf.cref[0] - rf.o[0] as f64 - half as f64], [0.0, 1.0, rf.cref[1] - rf.o[1] as f64 - half as f64]];
-        let keep = rf.keep.map(|k| if k { 1.0f32 } else { 0.0 });
-        shape.d = warp(&keep, m, [0, 0, side, side], true).d.iter().map(|v| *v > 0.5).collect();
+        shape = rf.own_shape();
     }
     let shape = grow_shape(&shape);
     if !shape.d.iter().any(|v| *v) || half > MAX_HALF {
@@ -1460,11 +1845,19 @@ fn plan(s: &mut Spot, cx: &Cx) -> Option<Planned> {
             let o = offs.get(k).copied().flatten()?;
             let near: Vec<[f64; 2]> = (k.saturating_sub(1)..(k + 2).min(n)).filter_map(|j| offs.get(j).copied().flatten()).collect();
             let med = |c: usize| median_f64(&near.iter().map(|v| v[c]).collect::<Vec<_>>()).unwrap_or(o[c]);
-            Some([med(0) * 0.5 + o[0] * 0.5, med(1) * 0.5 + o[1] * 0.5])
+            let m = [med(0) * 0.5 + o[0] * 0.5, med(1) * 0.5 + o[1] * 0.5];
+            // (more than jitter is the track's own jump, where the mark is clear)
+            Some(if s.clear(k) && (m[0] - o[0]).hypot(m[1] - o[1]) > 1.0 { o } else { m })
         })
         .collect();
     let place: Vec<Option<[f64; 2]>> = (0..n).map(|k| Some((sm.get(k).copied().flatten()?, s.at(k)?)).map(|(o, p)| [p[0] + o[0], p[1] + o[1]])).collect();
     let grain = grain_of(&rf.part, rf.cref, &shape, half, rf.at[2]);
+    let wide = whole(&rf.part, rf.cref, &shape, half, rf.at[2], WIDE_MIN).and_then(|(hole, half)| {
+        let mut d = Donors::new(hole.clone(), half)?;
+        cuts.iter().for_each(|c| d.look(c));
+        let (to, w) = d.choose()?;
+        Some((hole, half, to, w))
+    });
     let darkest = darkest_of(&rf.part, rf.cref, &shape, half);
     // How sure the place is, smoothed in time: a patch that lost its mark fades over a few frames.
     let good: Vec<bool> = (0..n).map(|k| s.score.get(k).is_some_and(|v| *v >= FIT_MIN) || s.edge.get(k).copied().unwrap_or(false)).collect();
@@ -1475,8 +1868,34 @@ fn plan(s: &mut Spot, cx: &Cx) -> Option<Planned> {
             gap.map_or(0.0, |g| (1.0 - (g as f32 - HOLD as f32) / FADE as f32).clamp(0.0, 1.0))
         })
         .collect();
-    let astray = sm.iter().flatten().map(|o| o[0].hypot(o[1])).fold(f64::NAN, f64::max);
-    Some(Planned { shape, place, offs: sm, good, conf, grain, darkest, astray, tether: 3.0 * rf.at[2] + 10.0 })
+    let dev = sm.iter().map(|o| o.map(|o| o[0].hypot(o[1]))).collect();
+    let mut laid = vec![(STAND, 1.0); n];
+    if let Some((hole, half, _, _)) = &wide {
+        for (k, l) in laid.iter_mut().enumerate() {
+            if let Some(Some(to)) = s.reach.get(k) {
+                *l = covering(hole, *half, &s.lin(rf, k, cx).0, to, STAND);
+            }
+        }
+        // The largest of the frames next to it, then their mean: a hole does not jump.
+        let near = |v: &[(f64, f64)], k: usize| v.get(k.saturating_sub(1)..(k + 2).min(n)).unwrap_or_default().to_vec();
+        let most: Vec<(f64, f64)> = (0..n).map(|k| near(&laid, k).iter().fold((STAND, 1.0_f64), |a, b| (a.0.max(b.0), a.1.max(b.1)))).collect();
+        laid = (0..n)
+            .map(|k| {
+                let v = near(&most, k);
+                (v.iter().map(|a| a.0).sum::<f64>() / v.len() as f64, v.iter().map(|a| a.1).sum::<f64>() / v.len() as f64)
+            })
+            .collect();
+    }
+    Some(Planned { shape, place, offs: sm, good, conf, grain, wide, laid, darkest, dev, tether: 3.0 * rf.at[2] + 10.0 })
+}
+
+/// Whether the background (neither skin nor what lies over it) comes within `reach` pixels of `at`.
+fn by_background(r: &FrameRecord, at: [f64; 2], reach: f64) -> bool {
+    let cell = (r.roi[2].saturating_sub(r.roi[0])) as f64 / r.skin_res.max(1) as f64;
+    let n = (reach / cell.max(1.0)).ceil() as i32;
+    (-n..=n)
+        .flat_map(|j| (-n..=n).map(move |i| (f64::from(i) * cell, f64::from(j) * cell)))
+        .any(|(x, y)| x.hypot(y) <= reach && r.skin_at(at[0] + x, at[1] + y) < 0.2 && r.cover_at(at[0] + x, at[1] + y) < 0.2)
 }
 
 /// Spot `s`'s patch in frame `k`: its amount before the decision and the frame pixels (centres)
@@ -1484,10 +1903,19 @@ fn plan(s: &mut Spot, cx: &Cx) -> Option<Planned> {
 fn patch_pixels(s: &Spot, rf: &Reference, p: &Planned, k: usize, cx: &Cx, size: [usize; 2]) -> Option<(f64, Vec<[f64; 2]>)> {
     let (t, c) = (s.at(k)?, p.place.get(k).copied().flatten()?);
     let (lin, _) = s.lin(rf, k, cx);
-    let amount = smoothstep(0.12, 0.3, det(&lin).abs()) * smoothstep(0.0, 0.05, t[3]) * smoothstep(0.0, 1.0, f64::from(p.conf.get(k).copied().unwrap_or(0.0)));
+    // At the contour a mark is seldom recognised, but there it is in plain sight and nothing covers it.
+    if p.wide.is_some() && s.unknown(k) && !cx.records.get(k).and_then(Option::as_ref).is_some_and(|r| by_background(r, c, 2.0 * rf.at[2])) {
+        return None;
+    }
+    let amount = if p.wide.is_some() {
+        smoothstep(0.05, 0.2, s.turned(k))
+    } else {
+        smoothstep(0.12, 0.3, det(&lin).abs()) * smoothstep(0.0, 0.05, t[3]) * smoothstep(0.0, 1.0, f64::from(p.conf.get(k).copied().unwrap_or(0.0)))
+    };
     if amount.is_nan() || amount <= 0.0 || wild(&lin) {
         return None;
     }
+    let lin = if p.wide.is_some() { s.laid(p, &lin, k) } else { lin };
     let hf = rf.half as f64;
     let o = mul(&lin, [hf, hf]);
     let m = [[lin[0][0], lin[0][1], c[0] - o[0]], [lin[1][0], lin[1][1], c[1] - o[1]]];

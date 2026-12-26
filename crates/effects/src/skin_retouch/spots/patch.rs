@@ -14,6 +14,10 @@
 //! operations are its own (`GaussianBlur`: `round(8σ + 1) | 1` taps, reflect-101; `warpAffine`:
 //! the 1/32 grid; `dilate`: outside ignored; `remap`: the 1/32 grid).
 //!
+//! A large mark's patch ([`Patch::wide`]) is filled by the rules of `wide`, whose distances grow
+//! with the mark. The rest of this text is about the others: they are planned on the frame with the
+//! large ones already healed.
+//!
 //! Per frame, over the patches in priority order whose amount exceeds [`MIN_AMOUNT`] (at most
 //! [`MAX_PLACES`]):
 //! - `here`: the shape warped by `m` to the place (bilinear); `on = here > 0.25` (a patch with no
@@ -62,6 +66,7 @@ use super::fit::{Grid, cv_kernel, lab8_only, smoothstep, warp};
 use super::heal::MAX_HALF;
 use super::lightness;
 use super::telea::inpaint;
+use super::wide::{self, Wide};
 use crate::util::{premul, unpremul};
 
 /// Most patches healed in one frame (the first ones in priority order).
@@ -100,7 +105,7 @@ const REACH: f64 = 48.0;
 const CORE: f64 = 20.0;
 /// Largest patch box side and window: absurd fits heal nothing.
 const MAX_SIDE: usize = 4096;
-const MAX_WINDOW: usize = 1 << 24;
+pub(super) const MAX_WINDOW: usize = 1 << 24;
 /// Most pixels of one patch's own rectangle.
 const MAX_PATCH: usize = 1 << 20;
 
@@ -123,6 +128,8 @@ pub struct Patch {
     pub skin: [f32; 3],
     /// The buffer's scale against the analysed frame (the mean of the two axes).
     pub k: f32,
+    /// A large mark's limits: it is filled by the rules of `wide`, `grain` pointing at its donor.
+    pub wide: Option<Wide>,
 }
 
 /// One window's change: the rectangle `w × h` at `(x0, y0)` of the frame, per pixel the change of
@@ -140,7 +147,7 @@ pub struct Heal {
 
 impl Heal {
     /// The change at frame pixel `(x, y)` when this spot heals it.
-    fn at(&self, x: usize, y: usize) -> Option<[f32; 4]> {
+    pub(super) fn at(&self, x: usize, y: usize) -> Option<[f32; 4]> {
         let (i, j) = (x.checked_sub(self.x0)?, y.checked_sub(self.y0)?);
         if i >= self.w || j >= self.h {
             return None;
@@ -151,7 +158,7 @@ impl Heal {
 
 /// The straight sRGB-encoded colour of a pixel that may be healed (`None`: transparent or not
 /// finite). Tested before the transfer: it maps NaN to a finite value.
-fn straight(px: Px, linear: bool) -> Option<[f32; 3]> {
+pub(super) fn straight(px: Px, linear: bool) -> Option<[f32; 3]> {
     let (s, a) = unpremul(px);
     if !(a > 1e-6 && a.is_finite() && s.iter().all(|v| v.is_finite())) {
         return None;
@@ -188,7 +195,7 @@ fn meets(a: Rect, b: Rect) -> bool {
 }
 
 /// OpenCV's `GaussianBlur` of `ch` interleaved channels on `w × h`, reflect-101 at the plane's edges.
-fn gblur(src: &[f32], w: usize, h: usize, ch: usize, sigma: f64) -> Vec<f32> {
+pub(super) fn gblur(src: &[f32], w: usize, h: usize, ch: usize, sigma: f64) -> Vec<f32> {
     let row = w * ch;
     if row == 0 || h == 0 || src.len() != row * h {
         return src.to_vec();
@@ -222,7 +229,7 @@ fn gblur(src: &[f32], w: usize, h: usize, ch: usize, sigma: f64) -> Vec<f32> {
 }
 
 /// OpenCV's dilation by a `(2r + 1)²` square (outside the plane takes no part).
-fn dilate(m: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
+pub(super) fn dilate(m: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
     let mut tmp = vec![false; w * h];
     let mut pre = vec![0u32; w.max(h) + 1];
     for y in 0..h {
@@ -258,14 +265,17 @@ fn grid32(v: f32) -> Option<(isize, f32)> {
 // ------------------------------------------------------------------ patches
 
 /// A patch on the frame: its warp, the box `here` can touch, `here` on it, and its window.
-struct Prep {
-    index: usize,
-    amount: f32,
+pub(super) struct Prep {
+    pub(super) index: usize,
+    pub(super) amount: f32,
     skin: [f32; 3],
-    shift: [f32; 2],
-    rect: Rect,
-    here: Vec<f32>,
+    pub(super) shift: [f32; 2],
+    pub(super) rect: Rect,
+    pub(super) here: Vec<f32>,
     zone: Rect,
+    /// The radius of the shape's area on the buffer, and the limits of a mark that is large there.
+    pub(super) r: f64,
+    pub(super) wide: Option<Wide>,
 }
 
 fn prep(p: &Patch, fw: usize, fh: usize, sc: Sc) -> Option<Prep> {
@@ -303,11 +313,14 @@ fn prep(p: &Patch, fw: usize, fh: usize, sc: Sc) -> Option<Prep> {
     let (g0, g1) = (f64::from(p.grain[0]), f64::from(p.grain[1]));
     let shift = [(a * g0 + b * g1) as f32, (c * g0 + d * g1) as f32];
     let by = (REACH * sc.0 + f64::from(shift[0].hypot(shift[1])) + 2.0).ceil() as usize;
-    Some(Prep { index: p.index, amount: p.amount.min(1.0), skin: p.skin, shift, rect, here, zone: grow(rect, by, fw, fh) })
+    let r = (p.shape.iter().filter(|v| **v).count() as f64 / std::f64::consts::PI * (a * d - b * c).abs()).sqrt();
+    let wide = p.wide.and_then(Wide::sane).filter(|_| (wide::SIZES.0..=wide::SIZES.1).contains(&r));
+    Some(Prep { index: p.index, amount: p.amount.min(1.0), skin: p.skin, shift, rect, here, zone: grow(rect, by, fw, fh), r, wide })
 }
 
 /// The patches of a frame `img` (premultiplied RGBA in the working space): one [`Heal`] per group
-/// of patches whose windows meet, in the order of their first patch (see the module doc). `skin`:
+/// of patches whose windows meet, in the order of their first patch (see the module doc), after one
+/// for every large patch, the largest first. `skin`:
 /// the frame's render-time analysis, for its skin plane (`None`: no guard).
 pub fn plan_heal(img: &Image, patches: &[Patch], skin: Option<&Portrait>, linear: bool) -> Vec<Heal> {
     let (fw, fh) = (img.width as usize, img.height as usize);
@@ -319,7 +332,12 @@ pub fn plan_heal(img: &Image, patches: &[Patch], skin: Option<&Portrait>, linear
         return Vec::new();
     }
     let sc = Sc(k);
-    let preps: Vec<Prep> = patches.iter().filter(|p| p.amount > MIN_AMOUNT).take(MAX_PLACES).filter_map(|p| prep(p, fw, fh, sc)).collect();
+    let all = patches.iter().filter(|p| p.amount > MIN_AMOUNT).take(MAX_PLACES).filter_map(|p| prep(p, fw, fh, sc));
+    let (large, preps): (Vec<Prep>, Vec<Prep>) = all.partition(|p| p.wide.is_some());
+    let mut frame = Frame { img, linear, fw, fh, skin, sc, preps: &preps, before: Vec::new() };
+    if !large.is_empty() {
+        frame.before = wide::plan(&frame, &large);
+    }
     // Union of patches whose windows meet; groups in the order of their first patch.
     let mut group: Vec<usize> = (0..preps.len()).collect();
     for i in 0..preps.len() {
@@ -338,22 +356,27 @@ pub fn plan_heal(img: &Image, patches: &[Patch], skin: Option<&Portrait>, linear
             groups.push(members);
         }
     }
-    let frame = Frame { img, linear, fw, fh, skin, sc, preps: &preps };
     let works: Vec<Work> = groups.par_iter().filter_map(|m| frame.work(m)).collect();
     let ring: Vec<f32> = works.iter().flat_map(|w| w.ring.iter().copied()).collect();
     let lim = LIM.0 * super::median_f32(&ring).unwrap_or(0.0) + LIM.1;
-    works.into_par_iter().filter_map(|w| frame.finish(w, lim)).collect()
+    let small: Vec<Heal> = works.into_par_iter().filter_map(|w| frame.finish(w, lim)).collect();
+    let mut heals = frame.before;
+    heals.extend(small);
+    heals
 }
 
 /// What every window reads.
-struct Frame<'a> {
-    img: &'a Image,
-    linear: bool,
-    fw: usize,
-    fh: usize,
+pub(super) struct Frame<'a> {
+    pub(super) img: &'a Image,
+    pub(super) linear: bool,
+    pub(super) fw: usize,
+    pub(super) fh: usize,
     skin: Option<&'a Portrait>,
     sc: Sc,
-    preps: &'a [Prep],
+    /// The patches of ordinary marks.
+    pub(super) preps: &'a [Prep],
+    /// The changes of the large marks' patches, which the others are planned over.
+    before: Vec<Heal>,
 }
 
 /// One window, between the two steps (`lim` needs every window's ring).
@@ -376,7 +399,7 @@ struct Work {
 
 impl Frame<'_> {
     /// The frame's skin plane says pixel `(x, y)` is not skin.
-    fn not_skin(&self, x: usize, y: usize) -> bool {
+    pub(super) fn not_skin(&self, x: usize, y: usize) -> bool {
         let Some(p) = self.skin else { return false };
         let res = selfie::SIZE;
         if p.side == 0 || p.skin.len() != res * res {
@@ -385,6 +408,12 @@ impl Frame<'_> {
         let cell = p.side as f64 / res as f64;
         let at = |v: usize, o: usize| (((v as f64 + 0.5 - o as f64) / cell).trunc()).clamp(0.0, (res - 1) as f64) as usize;
         p.skin.get(at(y, p.y0) * res + at(x, p.x0)).is_some_and(|v| *v <= 127)
+    }
+
+    /// The straight colour of a pixel, the large marks healed.
+    fn colour(&self, x: usize, y: usize) -> Option<[f32; 3]> {
+        let own = self.img.data.get(y * self.fw + x).and_then(|px| straight(*px, self.linear))?;
+        Some(wide::healed(own, &self.before, x, y))
     }
 
     /// The first step on a group's window: everything up to the ring of `lim`.
@@ -400,8 +429,7 @@ impl Frame<'_> {
         }
         let n = w * h;
         let sc = self.sc;
-        let seen: Vec<Option<[f32; 3]>> =
-            (0..n).map(|i| self.img.data.get((y0 + i / w) * self.fw + x0 + i % w).and_then(|px| straight(*px, self.linear))).collect();
+        let seen: Vec<Option<[f32; 3]>> = (0..n).map(|i| self.colour(x0 + i % w, y0 + i / w)).collect();
         let valid: Vec<bool> = seen.iter().map(Option::is_some).collect();
         let col: Vec<[f32; 3]> = seen.iter().map(|c| c.map_or([0.0; 3], |c| c.map(|v| v * 255.0))).collect();
         // Every patch's alien test (frame-wide in the reference), only where `barren` is read: next
@@ -747,7 +775,7 @@ impl Patch {
         let shape = (0..side * side).map(|i| ((i % side) as f32 - half as f32).hypot((i / side) as f32 - half as f32) <= r + 2.0).collect();
         let l = super::lab(&skin);
         let skin = [l[0] - 5.0, l[1] + 128.0, l[2] + 128.0];
-        Patch { index: 0, x, y, m: [1.0, 0.0, 0.0, 1.0], amount: 1.0, half, shape, grain: [2.0 * r + 5.0, 0.0], skin, k: 1.0 }
+        Patch { index: 0, x, y, m: [1.0, 0.0, 0.0, 1.0], amount: 1.0, half, shape, grain: [2.0 * r + 5.0, 0.0], skin, k: 1.0, wide: None }
     }
 }
 

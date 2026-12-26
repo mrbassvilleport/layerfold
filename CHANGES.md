@@ -92,14 +92,29 @@ this repository with that tag. Most of the changes are in `crates/ui-egui/`, `cr
   finds the mark itself in each frame by its look, so the patch sits on the mark and not on the
   tracker's guess, and gives the mark one shape for the whole clip. Each mark is healed in every
   frame that shows it or left alone in all of them, never in some frames only: a patch that shows,
-  flickers, appears or disappears is worse than a mark left as it is. A mark is left alone when it
-  comes close to the face's edge or to hair in several frames, when it moves away from where it was
-  followed (a fast move), or when no mark is found at its place. Edit Spots draws such marks
-  faint and says why when the pointer is over one; switching it off or on is still kept for later
-  analyses. The status line counts the marks healed and those left alone.
+  flickers, appears or disappears is worse than a mark left as it is. The exception is a large mark (see
+  below) that comes under hair for a while: its patch gives way to the hair and
+  comes back after it. A small mark is left alone when it comes close to the face's edge or to hair in several frames,
+  and any mark when it moves away from where it was followed (a fast move) or when no mark is found at its
+  place. Edit Spots draws such marks faint and says why when the pointer is over one; switching it off or
+  on is still kept for later analyses. The status line counts the marks healed and those left alone.
 - At render time the patch is filled from the skin around it, keeps the skin's fine grain and
   continues a line that crosses it, on the CPU and on the GPU (`crates/effects/src/skin_retouch/spots.rs`
   and `spots/`, `crates/gpu/src/fx_skin.rs`). What is not skin next to the patch stays as it is.
+- A large mark (16 pixels across or more on the frame, as on a close-up) gets a patch whose every distance
+  grows with the mark (`spots/wide.rs`, `spots/donor.rs`). The hole takes in the highlight of a glossy pimple. The
+  tone under it is the smoothest surface held by the skin at its edge, and the pores and fine creases come
+  from clean skin beside it, one place chosen for the whole clip. Smaller marks are filled as before.
+- A large pimple is healed through the whole turn of the head, in profile too. At the face's contour each
+  pixel is taken as a mix of skin and background, and only its skin part is filled, so the contour keeps its
+  place and its softness, and the pimple's bump stays on it without its colour. In a fast turn back the patch
+  is placed from the first frame that shows the mark clearly, backwards, so it no longer lags behind. Where
+  the turned pimple no longer looks like itself, its redness says where it is and how large its patch has to be
+  (`spots/seen.rs`), so it does not show through for a few frames.
+- A glossy pimple's highlight no longer counts as the hard edge of a piercing, so such pimples are healed by
+  themselves on close-ups too; what shows unlit grey, as metal does, is still left alone. A large mark clicked
+  in Edit Spots is measured and followed by its own size: its red rim goes with it, and the patch no longer
+  falls behind in a turn of the head.
 - The stored analysis changed with this: a project analysed by an earlier version has its analysis
   made again in the background once it is opened with the models loaded, and its pimples are not
   healed until then. Marks chosen by hand and switched off are kept.
@@ -254,12 +269,13 @@ a script can still write and read files through other commands, even with its pe
 - Skin Retouch's pimple removal needs its analysis first, and the analysis reads every frame up to
   four times: 46 seconds for a five-second 24 fps clip of 1280×704 (15 to 20 seconds for every second
   of a 60 fps 1080×1920 clip before the check of the marks was added; not measured since). Marks on
-  the neck or on a side of the face seen only briefly are not found. A pimple that comes close to the
-  face's contour or to hair in several frames, or that is lost in a fast move, stays as it is in the
-  whole clip. The distances of that check are in frame pixels and were set on faces 430 to 610 pixels
-  tall (1080×1920 clips); 4K footage was not checked. Nor was the new fill with a blurring effect
-  above Skin Retouch. In a preview at half or quarter resolution a patch is coarser than in the
-  full-size render. Checked on four clips.
+  the neck or on a side of the face seen only briefly are not found. A small pimple that comes close to the
+  face's contour or to hair in several frames, or any that is lost in a fast move, stays as it is in the
+  whole clip. A large one goes in profile, but its bump stays on the contour. The distances of that check are in frame pixels
+  and were set on faces 430 to 610 pixels tall (1080×1920 clips). The
+  patch of a very large pimple can be a little smoother than the skin around it. Close-ups were checked on
+  generated people only. The fill was not checked with a blurring effect above Skin Retouch. In a
+  preview at half or quarter resolution a patch is coarser than in the full-size render. Checked on four clips.
 - The soft blemish filter takes about 0.1 s of CPU per frame for a face 860 pixels tall (1280×704) and
   for a 4K portrait, on 12 threads, and runs on every frame not yet cached. Moles are found only inside
   the area searched for pimples: a mole near the hair or the face's edge outside it gets no circle, and

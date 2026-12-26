@@ -10,6 +10,9 @@
 //! [`LEVELS`] tried in turn (a mark touching a shadow comes apart from it at a higher one, a faint
 //! one shows at the last). A part that runs out of reach is a fold or a shadow, not the mark; with
 //! none left the shape is a disc of [`PLAIN`] radii: what was clicked is covered whatever it is.
+//! A click has one size and a large pimple may not fit it, whole or with its red rim; a rim left outside
+//! the hole shines through as a pink trace. So a large round mark is also looked for in wider circles
+//! ([`WIDER`]) and then measured once more by its own size ([`ROOM`]).
 //!
 //! **Every frame.** The mesh carries the anchor's point: `p_k = c_k + lin_k·(p − c)`, `c` the mean
 //! of the [`NEAR`] mesh points nearest the anchor and `lin_k` their least-squares change. The mesh
@@ -28,12 +31,19 @@
 //! **How much.** Per frame, not for the clip: the patch fades where the place turns away from the
 //! camera or something covers it (both judged against the anchor, where the user saw it), and where
 //! there is no mesh unless the match is sure. A frame that does not show the place is no reason to
-//! leave the others.
+//! leave the others. A large mark's patch keeps to the skin at the face's contour by itself (`wide`), so in
+//! profile it stays, and only what lies over the face (the record's `cover`) takes it away.
+//!
+//! **A large mark** (its shape's radius is [`WIDE_MIN`] or more) gets its whole hole and a donor, as the
+//! automatic spots do (see `donor`), looked for where the mesh carries it: a few pixels off the
+//! exact place change nothing in the skin around.
 
 use rayon::prelude::*;
 
+use super::donor::{Cut, Donors, LOOKS, Place, WIDE_MIN};
 use super::fit::{
-    Grid, NEAR, Part, affine, blur, darkest_of, det, grain_of, grow_shape, mark_half, markness, mul, reference_reach, shape_half, smoothstep, wild,
+    GROW, Grid, NEAR, Part, STAND, affine, blur, darkest_of, det, grain_of, grow_shape, mark_half, markness, mul, reference_reach, shape_half, smoothstep,
+    stood, whole, wild,
 };
 use super::heal::{HealSpot, LeftAlone, SpotFit};
 use super::track::front_of;
@@ -47,6 +57,13 @@ const LEVELS: [f32; 4] = [2.5, 4.0, 6.0, 1.6];
 /// The mark lies within this many radii of the click (its nearest pixel), and is no wider.
 const AT_CLICK: f64 = 0.7;
 const WIDEST: f64 = 2.6;
+/// Where no mark fits the spot, a large one is looked for in circles this many times wider. It is about
+/// as wide each way (its area's diameter to its longer side): a fold or a shadow is not.
+const WIDER: [f64; 2] = [1.4, 1.9];
+const ROUND: f64 = 0.7;
+/// A large mark is measured again with this many of its own radii (at most so many of the spot's), and
+/// what is found then is taken up to this many times larger: more is a shadow around it.
+const ROOM: (f64, f64, f64) = (1.6, 2.5, 1.5);
 /// Radius of the shape where no mark is seen, in spot radii.
 const PLAIN: f64 = 0.8;
 /// Match score of a sure place, and the one below which a match says nothing.
@@ -336,10 +353,14 @@ struct Carried {
 
 struct Anchor {
     frame: usize,
+    /// The radius it is followed by, and the one its circle has.
     r: f64,
+    shown: f64,
     half: usize,
     shape: Vec<bool>,
     grain: [f64; 2],
+    /// A large mark's hole, its half side, the search for its donor and the frames of it.
+    wide: Option<(Vec<bool>, usize, Donors, Vec<usize>)>,
     skin: [f32; 3],
     look: Look,
     /// The same of the mark alone, for its exact place.
@@ -433,8 +454,24 @@ impl<'a> HandFitter<'a> {
         }
         let n = self.records.len();
         let px = Pixels { img, linear };
+        let rec = self.records.get(k).and_then(Option::as_ref);
         self.spots.par_iter_mut().filter(|s| s.pass == pass).for_each(|s| {
-            let Some(a) = &s.anchor else { return };
+            let Some(a) = &mut s.anchor else { return };
+            if let (Some((.., donors, on)), Some(c)) = (&mut a.wide, a.way.get(k).copied().flatten())
+                && on.contains(&k)
+            {
+                let place = Place {
+                    rgb: &|x, y| px.rgb(x, y).map(f32::from),
+                    size: [img.width as usize, img.height as usize],
+                    at: c.at,
+                    lin: c.lin,
+                    others: &[],
+                    skin: &|x, y| rec.is_none_or(|r| r.skin_at(x, y) >= 0.5),
+                };
+                if let Some(cut) = Cut::of(&place, donors.half()) {
+                    donors.look(&cut);
+                }
+            }
             s.crops.resize_with(n, || None);
             let got = a.way.get(k).copied().flatten().and_then(|c| Kept::of(&px, c.at, crop_reach(a.r) + c.off as usize));
             if let Some(c) = s.crops.get_mut(k) {
@@ -478,8 +515,12 @@ fn anchor_of(records: &[Option<FrameRecord>], uv: &UvMap, m: &HandMark, k: usize
     // (two looks at one frame place an unsure mesh a little apart)
     let near = leash(r).max(0.08 * f64::from(rec.face_h));
     let at = clicked.filter(|c| (c[0] - on[0]).hypot(c[1] - on[1]) <= near).unwrap_or(on);
-    let part = px.part(at, reference_reach(r) + 2 * r.ceil() as usize, true)?;
-    let (at, shape, half) = shape_at(&part, at, r)?;
+    // (with room for a large mark's own size)
+    let part = px.part(at, reference_reach(r) + 5 * r.ceil() as usize, true)?;
+    let (at, shape, half, own) = shape_at(&part, at, r)?;
+    // A large mark is followed by a picture of all of it: the click's circle holds a bit of its glossy core,
+    // which looks different in every light, and the patch would stay behind in a turn.
+    let by = own.map_or(r, |s| (ROOM.0 * s).max(r));
     let grid = Grid { w: 2 * half + 1, h: 2 * half + 1, d: shape };
     let grain = grain_of(&part, at, &grid, half, r);
     let (win, _) = part.lab_window(at[0], at[1], mark_half(r))?;
@@ -496,15 +537,42 @@ fn anchor_of(records: &[Option<FrameRecord>], uv: &UvMap, m: &HandMark, k: usize
         median_f64(&v).map_or(128.0, |m| m as f32)
     };
     let skin = [dark, around(1), around(2)];
-    let detail = Detail::of(&part, r);
-    let (look, mark) = (Look::of(&detail, at, r, 0.6 * r + 2.0), Look::of(&detail, at, r, 0.25 * r + 1.0));
+    let detail = Detail::of(&part, by);
+    let (look, mark) = (Look::of(&detail, at, by, 0.6 * by + 2.0), Look::of(&detail, at, by, 0.25 * by + 1.0));
     let mut idx: Vec<usize> = (0..mesh.len()).collect();
     let far = |i: usize| mesh.get(i).map_or(f64::INFINITY, |p| (f64::from(p[0]) - at[0]).hypot(f64::from(p[1]) - at[1]));
     idx.sort_by(|a, b| far(*a).total_cmp(&far(*b)));
     idx.truncate(NEAR);
     let way = carry(records, k, at, &idx);
     let facing = sc / f64::from(front_of(&scale)).max(1e-6);
-    Some(Anchor { frame: k, r, half, shape: grid.d, grain, skin, look, mark, facing, seen: f64::from(rec.skin_at(at[0], at[1])), tri, way })
+    let wide = whole(&part, at, &grid, half, r, WIDE_MIN).and_then(|(hole, half)| {
+        // The clicked frame and frames spread over where the place is seen.
+        let seen = |j: &usize| {
+            let c = way.get(*j).copied().flatten().filter(|c| c.own && c.vouched && !wild(&c.lin));
+            c.is_some_and(|c| records.get(*j).and_then(Option::as_ref).is_some_and(|r| r.skin_at(c.at[0], c.at[1]) >= 0.5))
+        };
+        let ks: Vec<usize> = (0..way.len()).filter(seen).collect();
+        let mut on: Vec<usize> = (1..LOOKS).filter_map(|i| ks.get((2 * i - 1) * ks.len() / (2 * (LOOKS - 1))).copied()).chain([k]).collect();
+        on.sort_unstable();
+        on.dedup();
+        Some((hole.d.clone(), half, Donors::new(hole, half)?, on))
+    });
+    Some(Anchor {
+        frame: k,
+        r: by,
+        shown: own.map_or(r, |s| s.max(r)),
+        half,
+        shape: grid.d,
+        grain,
+        wide,
+        skin,
+        look,
+        mark,
+        facing,
+        seen: f64::from(rec.skin_at(at[0], at[1])),
+        tri,
+        way,
+    })
 }
 
 /// Where the mesh carries the point `at` of frame `k0` in every frame. A frame without a mesh
@@ -549,13 +617,29 @@ fn carry(records: &[Option<FrameRecord>], k0: usize, at: [f64; 2], idx: &[usize]
 }
 
 /// The anchor's place (a mark's middle, or the click) and shape (see the module doc).
-fn shape_at(part: &Part, at: [f64; 2], r: f64) -> Option<([f64; 2], Vec<bool>, usize)> {
-    let half = shape_half(r);
+fn shape_at(part: &Part, at: [f64; 2], r: f64) -> Option<Shape> {
+    let find = |r: f64, levels: &[f32]| {
+        let (win, o) = part.lab_window(at[0], at[1], mark_half(r))?;
+        let e = markness(&win, r);
+        levels.iter().find_map(|t| component(&e, o, at, r, *t))
+    };
+    let size = |m: &([f64; 2], Pts)| (m.1.len() as f64 / std::f64::consts::PI).sqrt();
+    let large = |m: &([f64; 2], Pts)| size(m) + GROW as f64 >= WIDE_MIN;
+    let round = |m: &([f64; 2], Pts)| 2.0 * size(m) >= ROUND * extent(&m.1);
+    let (mut mark, mut half) = (find(r, &LEVELS), shape_half(r));
+    if mark.is_none()
+        && let Some((m, own)) = WIDER.iter().find_map(|g| find(g * r, &LEVELS[..3]).filter(|m| large(m) && round(m)).map(|m| (m, g * r)))
+    {
+        (mark, half) = (Some(m), shape_half(own));
+    }
+    if let Some(s) = mark.as_ref().filter(|m| large(m)).map(size) {
+        let own = (ROOM.0 * s).min(ROOM.1 * r);
+        if let Some(m) = find(own, &LEVELS[..1]).filter(|m| own > r && (s..=ROOM.2 * s).contains(&size(m))) {
+            (mark, half) = (Some(m), shape_half(own));
+        }
+    }
     let side = 2 * half + 1;
-    let n = mark_half(r);
-    let (win, o) = part.lab_window(at[0], at[1], n)?;
-    let e = markness(&win, r);
-    let mark = LEVELS.iter().find_map(|t| component(&e, o, at, r, *t));
+    let own = mark.as_ref().filter(|m| large(m)).map(size);
     let (c, pts) = mark.unwrap_or_else(|| {
         let d = (PLAIN * r).max(1.5);
         let q = d.ceil() as isize;
@@ -573,10 +657,19 @@ fn shape_at(part: &Part, at: [f64; 2], r: f64) -> Option<([f64; 2], Vec<bool>, u
     }
     let g = grow_shape(&g);
     // The shape is on whole pixels: so is the place it belongs to.
-    g.d.iter().any(|v| *v).then_some(([cx as f64, cy as f64], g.d, half))
+    g.d.iter().any(|v| *v).then_some(([cx as f64, cy as f64], g.d, half, own))
 }
 
 type Pts = Vec<(isize, isize)>;
+
+/// The place, the shape around it, its half side, and a large mark's own radius.
+type Shape = ([f64; 2], Vec<bool>, usize, Option<f64>);
+
+/// The longer side of the box around.
+fn extent(pts: &Pts) -> f64 {
+    let ext = |f: fn(&(isize, isize)) -> isize| pts.iter().map(f).max().unwrap_or(0) - pts.iter().map(f).min().unwrap_or(0) + 1;
+    ext(|p| p.0).max(ext(|p| p.1)) as f64
+}
 
 /// The mark at the click: the 8-connected part of `e > t` nearest it, when it ends within reach.
 fn component(e: &Grid<f32>, o: [isize; 2], at: [f64; 2], r: f64, t: f32) -> Option<([f64; 2], Pts)> {
@@ -607,8 +700,7 @@ fn component(e: &Grid<f32>, o: [isize; 2], at: [f64; 2], r: f64, t: f32) -> Opti
             }
         }
     }
-    let ext = |f: fn(&(isize, isize)) -> isize| pts.iter().map(f).max().unwrap_or(0) - pts.iter().map(f).min().unwrap_or(0) + 1;
-    if pts.len() < 4 || ext(|p| p.0).max(ext(|p| p.1)) as f64 > (WIDEST * r).max(5.0) {
+    if pts.len() < 4 || extent(&pts) > (WIDEST * r).max(5.0) {
         return None;
     }
     let n = pts.len() as f64;
@@ -841,6 +933,7 @@ fn place(records: &[Option<FrameRecord>], uv: &UvMap, m: &HandMark, a: &Anchor, 
         let hi = hi.min(at_anchor).max(0.05);
         smoothstep(lo.min(0.5 * hi), hi, v)
     };
+    let large = a.wide.is_some();
     let raw: Vec<f64> = (0..n)
         .map(|k| {
             let (Some(c), Some(rec), Some(o)) = (way.get(k).copied().flatten(), records.get(k).and_then(Option::as_ref), off.get(k)) else { return 0.0 };
@@ -848,7 +941,8 @@ fn place(records: &[Option<FrameRecord>], uv: &UvMap, m: &HandMark, a: &Anchor, 
             let faces = match rec.any_mesh().filter(|_| c.own) {
                 Some(mesh) => {
                     let s = uv.tri_scale(mesh);
-                    part(0.25, 0.5, a.facing, f64::from(s.get(a.tri).copied().unwrap_or(0.0)) / f64::from(front_of(&s)).max(1e-6))
+                    let (lo, hi) = if large { (0.1, 0.3) } else { (0.25, 0.5) };
+                    part(lo, hi, a.facing, f64::from(s.get(a.tri).copied().unwrap_or(0.0)) / f64::from(front_of(&s)).max(1e-6))
                 }
                 None if sure.get(k).is_some_and(Option::is_some) => 1.0,
                 None => 0.0,
@@ -857,6 +951,10 @@ fn place(records: &[Option<FrameRecord>], uv: &UvMap, m: &HandMark, a: &Anchor, 
             let near = sure.get(k.saturating_sub(RAMP)..(k + RAMP + 1).min(n)).is_some_and(|s| s.iter().any(Option::is_some));
             if !c.vouched && !near {
                 return 0.0;
+            }
+            if large {
+                // Its patch keeps to the skin at the face's contour by itself.
+                return faces * (1.0 - smoothstep(0.3, 0.6, f64::from(rec.cover_at(at[0], at[1]))));
             }
             faces * part(0.25, 0.6, a.seen, f64::from(rec.skin_at(at[0], at[1])))
         })
@@ -881,14 +979,18 @@ fn place(records: &[Option<FrameRecord>], uv: &UvMap, m: &HandMark, a: &Anchor, 
             continue;
         }
         let at = [(c.at[0] + o[0]) as f32, (c.at[1] + o[1]) as f32];
-        let r = a.r * det(&c.lin).abs().sqrt();
+        let r = a.shown * det(&c.lin).abs().sqrt();
         if let (Some(p), Some(f)) = (places.get_mut(k), fits.get_mut(k)) {
             *p = Some([at[0], at[1], r as f32, v as f32]);
-            *f = Some([at[0], at[1], c.lin[0][0] as f32, c.lin[0][1] as f32, c.lin[1][0] as f32, c.lin[1][1] as f32, v as f32]);
+            let lin = if large { stood(&c.lin, STAND) } else { c.lin };
+            *f = Some([at[0], at[1], lin[0][0] as f32, lin[0][1] as f32, lin[1][0] as f32, lin[1][1] as f32, v as f32]);
         }
     }
-    let fit = SpotFit::healed(a.half, a.shape.clone(), a.grain.map(|v| v as f32), a.skin, &fits)
-        .filter(|f| f.frames() > 0)
-        .unwrap_or_else(|| SpotFit::left_alone(LeftAlone::NoMark));
+    let wide = a.wide.as_ref().and_then(|(hole, half, donors, _)| Some((hole, *half, donors.choose()?)));
+    let fit = match wide {
+        Some((hole, half, (to, w))) => SpotFit::healed(half, hole.clone(), to.map(|v| v as f32), a.skin, &fits).map(|f| f.widened(Some(w))),
+        None => SpotFit::healed(a.half, a.shape.clone(), a.grain.map(|v| v as f32), a.skin, &fits),
+    };
+    let fit = fit.filter(|f| f.frames() > 0).unwrap_or_else(|| SpotFit::left_alone(LeftAlone::NoMark));
     HealSpot { fit: Some(fit), ..HealSpot::from_dense(m.index, &places).on_face(true, m.spot.uv()) }
 }

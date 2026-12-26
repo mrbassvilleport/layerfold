@@ -595,7 +595,7 @@ fn disc(x: f32, y: f32, r: f32, amount: f32, skin: [f32; 3]) -> skin_retouch::sp
     let shape = (0..side * side).map(|i| ((i % side) as f32 - half as f32).hypot((i / side) as f32 - half as f32) <= r + 2.0).collect();
     let l = skin_retouch::spots::lab(&skin);
     let skin = [l[0] - 5.0, l[1] + 128.0, l[2] + 128.0];
-    skin_retouch::spots::Patch { index: 0, x, y, m: [1.0, 0.0, 0.0, 1.0], amount, half, shape, grain: [2.0 * r + 5.0, 0.0], skin, k: 1.0 }
+    skin_retouch::spots::Patch { index: 0, x, y, m: [1.0, 0.0, 0.0, 1.0], amount, half, shape, grain: [2.0 * r + 5.0, 0.0], skin, k: 1.0, wide: None }
 }
 
 /// The GPU healing of `img` by `heals` (on the buffer's own grid).

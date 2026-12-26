@@ -105,6 +105,46 @@ fn plain_skin_is_healed_where_it_was_clicked() {
 }
 
 #[test]
+fn a_large_mark_is_covered_with_its_rim() {
+    let uv = map();
+    let (spot, _) = cheeks(&uv);
+    let records: Vec<_> = (0..N).map(|k| Some(record(&uv, Some(mesh(&uv, offset(k), None))))).collect();
+    // A red core 11 px wide each way and a faint rim out to 15 px; the click's own circle holds neither.
+    let pic = |k: usize| {
+        let mut f = frame(offset(k), &[]);
+        for (i, c) in f.iter_mut().enumerate() {
+            let d = ((i % W) as f32 - offset(k)[0] - spot[0]).hypot((i / W) as f32 - offset(k)[1] - spot[1]);
+            let g = 0.12 * ((13.0 - d) / 4.0).clamp(0.0, 1.0) + 0.025 * ((16.0 - d) / 2.0).clamp(0.0, 1.0);
+            // (the skin of these clips is rough: a faint rim would drown in it)
+            *c = [0.78 + 0.2 * (c[0] - 0.78), 0.58 + 0.2 * (c[1] - 0.58) - g, 0.48 + 0.2 * (c[2] - 0.48) - 0.7 * g];
+        }
+        f
+    };
+    for click_r in [6.5, 8.0, 10.0] {
+        let s = follow(&uv, &records, click(&uv, spot, click_r), pic);
+        holds(&s, spot, 1.5);
+        // Its circle is the mark's, whatever the click's is.
+        assert!((14.0..17.0).contains(&s.at(CLICKED).unwrap()[2]), "{:?}", s.at(CLICKED));
+        let f = s.fit.unwrap();
+        let r = (f.shape.iter().filter(|v| **v).count() as f32 / std::f32::consts::PI).sqrt();
+        assert!(f.wide.is_some() && (19.0..24.0).contains(&r), "click {click_r}: the hole's radius: {r}");
+    }
+    // At the face's contour the plane calls the place no skin: the patch stays, but not under hair.
+    let there = |hair: bool| {
+        let at = |k: usize| (20..30).contains(&k);
+        let of = |k: usize| FrameRecord {
+            skin: vec![if at(k) { 0 } else { 255 }; 256],
+            cover: vec![if hair && at(k) { 255 } else { 0 }; 64],
+            ..record(&uv, Some(mesh(&uv, offset(k), None)))
+        };
+        let s = follow(&uv, &(0..N).map(|k| Some(of(k))).collect::<Vec<_>>(), click(&uv, spot, 8.0), pic);
+        (0..N).map(|k| s.at(k).map_or(0.0, |p| p[3])).collect::<Vec<_>>()
+    };
+    assert!(there(false).iter().all(|a| *a > 0.99));
+    assert!(there(true)[23..27].iter().all(|a| *a == 0.0));
+}
+
+#[test]
 fn an_unsure_mesh_far_off_only_carries_the_spot() {
     let uv = map();
     let (spot, _) = cheeks(&uv);

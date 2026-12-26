@@ -40,6 +40,10 @@ pub(super) enum Mark {
     Dark,
     /// A dark disc with a sharp border (a stud).
     Hard,
+    /// A red mark with a sharp highlight on it.
+    Glossy,
+    /// A grey metal ball with the same highlight.
+    Metal,
 }
 
 /// A frame of a face moved by `off`, with marks at face (= layout) positions.
@@ -67,6 +71,21 @@ pub(super) fn frame(off: [f32; 2], marks: &[([f32; 2], Mark)]) -> Vec<[f32; 3]> 
                             c = [0.15, 0.12, 0.12];
                         }
                     }
+                    Mark::Glossy => {
+                        let g = (-(dx * dx + dy * dy) / (2.0 * 2.2 * 2.2)).exp();
+                        c = [c[0] + 0.12 * g, c[1] - 0.09 * g, c[2] - 0.06 * g];
+                        if dx.hypot(dy) < 1.8 {
+                            c = [1.0, 0.97, 0.95];
+                        }
+                    }
+                    Mark::Metal => {
+                        if dx.hypot(dy) < 4.0 {
+                            c = [0.42, 0.42, 0.44];
+                        }
+                        if dx.hypot(dy) < 1.8 {
+                            c = [1.0, 0.97, 0.95];
+                        }
+                    }
                 }
             }
             c.map(|v| v.clamp(0.0, 1.0))
@@ -92,7 +111,7 @@ pub(super) fn mesh(uv: &UvMap, off: [f32; 2], squash: Option<f32>) -> Vec<[f32; 
 }
 
 pub(super) fn record(uv: &UvMap, mesh: Option<Vec<[f32; 2]>>) -> FrameRecord {
-    FrameRecord { mesh, late: None, roi: [0, 0, W, H], face_h: uv.height() as f32, skin_res: 16, skin: vec![255; 256] }
+    FrameRecord { mesh, late: None, roi: [0, 0, W, H], face_h: uv.height() as f32, skin_res: 16, skin: vec![255; 256], cover: Vec::new() }
 }
 
 /// A layout position (pixel centre) on the left cheek, and one on the right.
@@ -283,6 +302,17 @@ fn a_hard_edged_dot_loses_auto() {
 }
 
 #[test]
+fn a_highlight_is_no_hard_edge_but_metal_is() {
+    let uv = map();
+    let (pimple, stud) = cheeks(&uv);
+    let n = 8;
+    let records = (0..n).map(|i| Some(record(&uv, Some(mesh(&uv, offset(i), None))))).collect();
+    let clip = Clip { candidates: vec![red_at(pimple), red_at(stud)], records, marks: vec![(pimple, Mark::Glossy), (stud, Mark::Metal)] };
+    let (_, cands, _) = track_clip(&uv, clip, None);
+    assert!(cands[0].auto && !cands[1].auto, "{cands:?}");
+}
+
+#[test]
 fn tracking_only_the_healed_chains_changes_nothing() {
     let uv = map();
     let (spot, far) = cheeks(&uv);
@@ -381,7 +411,7 @@ fn encoding_round_trips_and_rejects_garbage() {
     let bytes = base64_decode(&text).unwrap();
     assert!(bytes.len() <= 6 * t.places() + 64, "{} bytes for {} places", bytes.len(), t.places());
 
-    for bad in ["", "SRH", "not base64 at all!", "AAAA", &base64_encode(b"SRH\x02"), &base64_encode(b"SRH\x03"), &base64_encode(b"SRH\x05")] {
+    for bad in ["", "SRH", "not base64 at all!", "AAAA", &base64_encode(b"SRH\x02"), &base64_encode(b"SRH\x03"), &base64_encode(b"SRH\x04")] {
         assert!(HealTracks::decode(bad).is_none(), "{bad}");
     }
     for cut in [1, 2, 7, bytes.len() / 2, bytes.len() - 1] {
@@ -406,7 +436,7 @@ fn encoding_round_trips_and_rejects_garbage() {
         base64_encode(&b)
     };
     // index, flags, u, v, r, runs, gap, len.
-    let header = |frames: u64, spots: u64, runs: u64, len: u64| spot_header(4, frames, spots, &[0, 0, 80, 80, 8, runs, 0, len]);
+    let header = |frames: u64, spots: u64, runs: u64, len: u64| spot_header(5, frames, spots, &[0, 0, 80, 80, 8, runs, 0, len]);
     assert!(HealTracks::decode(&header(u64::MAX, 1, 1, 1)).is_none());
     assert!(HealTracks::decode(&header(9_000_000, 1, 1, 9_000_000)).is_none());
     assert!(HealTracks::decode(&header(100, 1 << 40, 1, 1)).is_none());
@@ -417,13 +447,13 @@ fn encoding_round_trips_and_rejects_garbage() {
     let place = [0u64, 0, 8, 16];
     // The last field: no fit.
     let fields = |flags: u64, u: u64| [0, flags, u, 80, 8, 1, 0, 1, place[0], place[1], place[2], place[3], 0];
-    let with = |flags: u64, u: u64| spot_header(4, 100, 1, &fields(flags, u));
+    let with = |flags: u64, u: u64| spot_header(5, 100, 1, &fields(flags, u));
     let read = |flags: u64| HealTracks::decode(&with(flags, 80)).map(|t| (t.spots[0].manual, t.spots[0].keep));
     // 1: made by hand, 2: a mole (kept by default), which a hand-made spot never is.
     assert_eq!([0, 1, 2, 3].map(read), [Some((false, false)), Some((true, false)), Some((false, true)), Some((true, false))]);
     assert!(HealTracks::decode(&with(8, 80)).is_none() && HealTracks::decode(&with(0, 1 << 40)).is_none());
-    // Version 3 (no moles) is not read: such an analysis is made again.
-    assert!(HealTracks::decode(&spot_header(3, 100, 1, &fields(0, 80))).is_none());
+    // Version 4 (no large marks) is not read: such an analysis is made again.
+    assert!(HealTracks::decode(&spot_header(4, 100, 1, &fields(0, 80))).is_none());
     // A mole goes through the encoding.
     let mole = HealTracks { spots: vec![HealSpot { keep: true, ..t.spots[1].clone() }, t.spots[0].clone()], ..t.clone() };
     assert_eq!(HealTracks::decode(&mole.encode()), Some(mole.clone()));

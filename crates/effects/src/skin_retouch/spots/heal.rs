@@ -2,7 +2,7 @@
 //! default, the moles kept by default and the hand-made ones) and their place in every frame, with
 //! a compact text encoding for a project file.
 //!
-//! Encoding (standard base64 of): `"SRH"`, version byte `4`; LEB128 varints `width`, `height`,
+//! Encoding (standard base64 of): `"SRH"`, version byte `5`; LEB128 varints `width`, `height`,
 //! `frames`; `start` and `frame_duration` as little-endian f64 bits; varint spot count; per spot
 //! its index (a candidate's, or a hand-made spot's place in its list), a flags varint (1: made by
 //! hand, 2: kept by default, a mole, 4: placed on its clicked frame alone; other bits make the text unreadable), its place on the face surface `u, v, r` (varints, 1/8 UV pixel) and its run count, and
@@ -16,28 +16,32 @@
 //! ([`LeftAlone`] `NoMark`, `Lost`, `Edge`; nothing follows). A healed spot continues with `half`
 //! (varint, at most [`MAX_HALF`]), the shape as `(2·half + 1)²` bits row-major, least significant
 //! bit first, padded to whole bytes, `grain` (2 zigzag varints, 1/8 pixel), `skin` (3 zigzag
-//! varints, 1/8) and runs like the places', a fit place being `x, y` in 1/8 pixel, the 2×2 `m` in
+//! varints, 1/8), a varint 0 or, for a large mark ([`Wide`]), 1 and three more (`calm` and `fine` in
+//! 1/64, `trust` in 1/255), and runs like the places', a fit place being `x, y` in 1/8 pixel, the 2×2 `m` in
 //! 1/1024 (all zigzag) and `amount` in 1/255 (plain in the first place), deltas after the first.
 //! After the last spot, only for a clip that shows several faces at once ([`ClipFaces`]): for every
 //! person retouched (at most [`MAX_PEOPLE`], to the end of the text), per frame
 //! a varint, 0 for nothing known, else twice the number of faces plus 1 where the chosen one was
 //! seen; then the faces, the chosen one first, as zigzag varints `x, y, h` in whole pixels,
 //! deltas from the same place in the list of the last frame that had it.
-//! Versions 1 (no face places), 2 (no fit) and 3 (no moles) are not read: such an analysis is made
-//! again.
+//! Versions 1 (no face places), 2 (no fit), 3 (no moles) and 4 (no large marks) are not read: such
+//! an analysis is made again.
 
 use effectcraft_track::roto::rle::{base64_decode, base64_encode};
 
 use super::super::faces::{ClipFaces, Face, MAX_OTHERS, MAX_PEOPLE, Scene};
 use super::patch::{MAX_PLACES, MIN_AMOUNT, Patch};
+use super::wide::Wide;
 
 const MAGIC: &[u8; 3] = b"SRH";
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 /// Position and radius steps per pixel (and per UV pixel), and alpha steps.
 pub(super) const POS_Q: f64 = 8.0;
 const ALPHA_Q: f64 = 255.0;
 /// Steps of a fit's 2×2 `m` per unit (its amount has [`ALPHA_Q`], its grain and skin [`POS_Q`]).
 const M_Q: f64 = 1024.0;
+/// Steps of a large mark's `calm` and `fine` (its `trust` has [`ALPHA_Q`]).
+const LIMIT_Q: f64 = 64.0;
 /// Largest stored `m` entry, in steps: the fit follows no mark through a larger change (its own
 /// limit is a row sum of 4).
 const MAX_M: i64 = 8 * M_Q as i64;
@@ -124,6 +128,8 @@ pub struct SpotFit {
     pub shape: Vec<bool>,
     /// Where the fine grain comes from: reference-frame pixels from the mark.
     pub grain: [f32; 2],
+    /// A large mark's limits (see `wide`): `shape` is its whole hole, `grain` where its donor lies.
+    pub wide: Option<Wide>,
     /// The darkest float Lab L of the mark (its 2nd percentile), and the 8-bit Lab a, b of the skin
     /// around it, at the reference frame.
     pub skin: [f32; 3],
@@ -172,7 +178,13 @@ impl SpotFit {
                 _ => runs.push((i, vec![p])),
             }
         }
-        Some(SpotFit { left: None, half: half as u16, shape, grain, skin, runs })
+        Some(SpotFit { left: None, half: half as u16, shape, grain, wide: None, skin, runs })
+    }
+
+    /// The same fit as a large mark's (`None`: an ordinary one's), rounded to the stored precision.
+    pub fn widened(self, wide: Option<Wide>) -> SpotFit {
+        let wide = wide.and_then(Wide::sane).filter(|_| self.left.is_none());
+        SpotFit { wide: wide.map(|w| Wide { calm: q(w.calm, LIMIT_Q), fine: q(w.fine, LIMIT_Q), trust: q(w.trust, ALPHA_Q) }), ..self }
     }
 
     /// The fit place in frame `i`: `[x, y, m00, m01, m10, m11, amount]`.
@@ -304,6 +316,7 @@ impl HealTracks {
                     grain: f.grain,
                     skin: f.skin,
                     k: ((kx + ky) / 2.0) as f32,
+                    wide: f.wide,
                 })
             })
             .take(MAX_PLACES * self.faces.len().max(1))
@@ -452,6 +465,11 @@ fn put_fit(b: &mut Vec<u8>, fit: Option<&SpotFit>) {
     b.extend_from_slice(&bits);
     for v in f.grain.iter().chain(&f.skin) {
         put(b, zig((f64::from(*v) * POS_Q).round() as i64));
+    }
+    let wide = f.wide.and_then(Wide::sane);
+    put(b, u64::from(wide.is_some()));
+    for (v, s) in wide.iter().flat_map(|w| [(w.calm, LIMIT_Q), (w.fine, LIMIT_Q), (w.trust, ALPHA_Q)]) {
+        put(b, (f64::from(v) * s).round() as u64);
     }
     put(b, f.runs.len() as u64);
     let mut end = 0usize;
@@ -636,6 +654,14 @@ impl Reader<'_> {
             }
             *v = (s as f64 / POS_Q) as f32;
         }
+        let wide = match self.var()? {
+            0 => None,
+            1 => {
+                let mut limit = |s: f64, most: f32| self.var().map(|v| (v as f64 / s) as f32).filter(|v| *v <= most);
+                Some(Wide { calm: limit(LIMIT_Q, Wide::MOST)?, fine: limit(LIMIT_Q, Wide::MOST)?, trust: limit(ALPHA_Q, 1.0)? })
+            }
+            _ => return None,
+        };
         let nruns = self.var()? as usize;
         if nruns > frames {
             return None;
@@ -675,6 +701,6 @@ impl Reader<'_> {
             }
             runs.push((start, places));
         }
-        Some(Some(SpotFit { left: None, half: half as u16, shape, grain: [vals[0], vals[1]], skin: [vals[2], vals[3], vals[4]], runs }))
+        Some(Some(SpotFit { left: None, half: half as u16, shape, grain: [vals[0], vals[1]], wide, skin: [vals[2], vals[3], vals[4]], runs }))
     }
 }

@@ -1722,8 +1722,8 @@ fn an_analysis_in_the_old_format_is_made_again() {
     s.skin.pending.clear();
     let cid = s.active_comp_id().unwrap();
     let key = crate::skin_spots::spots_key(&s.project, cid, s.active_comp().unwrap().layer(clip).unwrap(), fx).unwrap();
-    // Version 1 under analysis version 2, and version 3 (before moles) under 5.
-    for (format, analysis) in [(1u8, 2u32), (3, 5)] {
+    // Version 1 under analysis version 2, 3 (before moles) under 5, and 4 (before large marks) under 7.
+    for (format, analysis) in [(1u8, 2u32), (3, 5), (4, 7)] {
         // "SRH", the format, 16 × 16, 1 frame, start 0, 0.04 s, no spots.
         let mut b = b"SRH".to_vec();
         b.extend_from_slice(&[format, 0x10, 0x10, 0x01]);
@@ -1813,6 +1813,7 @@ fn heals_the_mark(second: bool) {
                 face_h: (FACE * uv.height()) as f32,
                 skin_res: 16,
                 skin: vec![255; 256],
+                cover: Vec::new(),
             })
         })
         .collect();

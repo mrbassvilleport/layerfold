@@ -74,9 +74,11 @@ flowchart TB
 
 - One model finds the face as a mesh of 478 points, the other says which pixels are skin. Together they
   keep the eyes, brows, lips and hair out of the retouch.
-- A patch is filled from the skin around the pimple and keeps the skin's grain.
+- A patch is filled from the skin around the pimple and keeps the skin's grain. A large pimple on a close-up is
+  replaced whole, highlight included, with the pores and fine creases of clean skin beside it.
 - A pimple is patched in every frame that shows it, or not at all. If the patch would show in some frames,
-  the pimple is left alone in the whole clip and Edit Spots says why.
+  the pimple is left alone in the whole clip and Edit Spots says why. A large pimple on a close-up is
+  patched through the whole turn of the head, in profile too; only next to hair does its patch give way for a while.
 - The soft filter needs no analysis. It fades small round dots that the analysis didn't list, and leaves
   folds, creases and broad blush.
 
@@ -93,6 +95,8 @@ flowchart TB
 - It heals marks on the face. The neck and the ears are skin to the smoothing, but marks there can't be chosen.
 - With the head turned far away the face mesh can be lost. The eyes and lips are then protected only by the
   coarser skin map.
+- In profile the redness of a big pimple goes, but its bump stays on the edge of the face. The patch of a very
+  big pimple can be a little smoother than the skin around it.
 - Small dark dots and freckles fade along with the pimples. Lower Blemishes, or protect the ones you want with Alt+click.
 - Frames that aren't cached play slowly, at a few frames per second.
 - Pimples aren't analysed on adjustment layers or on layers played backwards.
